@@ -1,0 +1,1039 @@
+import fs from 'node:fs';
+import readline from 'node:readline/promises';
+import { stdin as input, stdout as output } from 'node:process';
+import { resolveReMossAssets } from './codex-launcher.js';
+import {
+  formatDeviceMask,
+  getActiveDeviceSummary,
+  loadDevicesStore,
+  normalizeDeviceSecretKey,
+  removeSavedDevice,
+  scanLanForSshDevices,
+  switchSavedDevice,
+  testDeviceSsh,
+  upsertSavedDevice,
+  type SavedDevice,
+} from './device-store.js';
+import { MossEngineClient, type ApprovalRequestEvent, type ToolEvent } from './engine-client.js';
+import { fetchAvailableModels } from './probe.js';
+import { maskSecret, resolveApiKey } from './secrets.js';
+import { loadModelsStore, resolveActiveProfile, setDefaultProfile, upsertModelProfile } from './store.js';
+import type { ModelProfile } from './types.js';
+import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
+
+const MOSS_VERSION = '0.2.0';
+
+// ANSI styling helpers (zero external dependencies)
+const C = {
+  reset: '\x1b[0m',
+  bold: '\x1b[1m',
+  dim: '\x1b[2m',
+  cyan: '\x1b[36m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  red: '\x1b[31m',
+  magenta: '\x1b[35m',
+  blue: '\x1b[34m',
+  bgSelect: '\x1b[48;5;238m',
+};
+
+interface SlashCommandDef {
+  cmd: string;
+  desc: string;
+}
+
+export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
+  { cmd: '/model', desc: '配置或切换模型、Base URL 与 API Key（支持在线拉取模型列表）' },
+  { cmd: '/device', desc: '扫描局域网或连接/切换 RDK 开发板（IP / 用户名 / 掩码密码）' },
+  { cmd: '/key', desc: '快捷更换当前模型的 API Key（掩码输入 + 覆盖前在线探活）' },
+  { cmd: '/probe', desc: '快速对当前已连 RDK 板卡做一次只读硬件/温度体检' },
+  { cmd: '/tools', desc: '查看已挂载的 16 个 RDK MCP 工具及实时就绪状态' },
+  { cmd: '/skills', desc: '查看已加载的 Moss 通用诊断 Skill 与官方文档桥接' },
+  { cmd: '/doctor', desc: '检查 Moss 运行环境、模型配置、板卡连接与工具状态' },
+  { cmd: '/new', desc: '清空当前上下文，开启一轮全新的 Moss 对话' },
+  { cmd: '/help', desc: '显示全部斜杠命令与快捷键说明' },
+  { cmd: '/exit', desc: '退出 Moss' },
+];
+
+function filterSlashCommands(line: string): SlashCommandDef[] {
+  if (!line.startsWith('/')) return [];
+  const token = line.split(/\s+/)[0].toLowerCase();
+  if (line.includes(' ')) return [];
+  return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(token));
+}
+
+function charDisplayWidth(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function stringDisplayWidth(str: string): number {
+  let w = 0;
+  for (const ch of str) w += charDisplayWidth(ch);
+  return w;
+}
+
+function padRightVisual(str: string, width: number): string {
+  const w = stringDisplayWidth(str);
+  return w >= width ? str : str + ' '.repeat(width - w);
+}
+
+/**
+ * Interactive raw-TTY prompt with live `/` slash-command autocomplete popup,
+ * ↑/↓ selection, Tab completion, history navigation, and full CJK wide-char support.
+ */
+async function readPromptWithSlashMenu(
+  promptLabel: string,
+  history: string[],
+): Promise<string | null> {
+  if (!input.isTTY || !output.isTTY) {
+    const rl = readline.createInterface({ input, output });
+    try {
+      const ans = await rl.question(promptLabel);
+      return ans;
+    } catch {
+      return null;
+    } finally {
+      rl.close();
+    }
+  }
+
+  return new Promise<string | null>((resolve) => {
+    const promptPlainLen = stringDisplayWidth(promptLabel.replace(/\x1b\[[0-9;]*m/g, ''));
+    let buffer = '';
+    let cursor = 0; // code-point index
+    let menuIndex = 0;
+    let renderedMenuLines = 0;
+    let historyIdx = history.length;
+    let savedDraft = '';
+
+    const toChars = (s: string) => Array.from(s);
+
+    const clearMenu = () => {
+      if (renderedMenuLines <= 0) return;
+      output.write('\x1b7'); // save cursor
+      for (let i = 0; i < renderedMenuLines; i++) {
+        output.write('\n\x1b[2K\r');
+      }
+      output.write('\x1b8'); // restore cursor
+      renderedMenuLines = 0;
+    };
+
+    const render = () => {
+      const matches = filterSlashCommands(buffer);
+      if (menuIndex >= matches.length) menuIndex = Math.max(0, matches.length - 1);
+
+      // Clear previous menu below line
+      clearMenu();
+
+      // Redraw prompt + current buffer
+      output.write(`\r\x1b[2K${promptLabel}${buffer}`);
+
+      // Compute visual cursor column
+      const beforeCursor = toChars(buffer).slice(0, cursor).join('');
+      const targetCol = promptPlainLen + stringDisplayWidth(beforeCursor) + 1;
+
+      if (matches.length > 0) {
+        const cols = Math.max(60, output.columns || 80);
+        const lines: string[] = [];
+        lines.push(`${C.dim}  ┌─ 命令提示 (↑/↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭)${C.reset}`);
+        matches.forEach((m, idx) => {
+          const selected = idx === menuIndex;
+          const prefix = selected ? `${C.cyan}${C.bold}  ▸ ` : '    ';
+          const cmdPad = m.cmd.padEnd(10);
+          const maxDesc = Math.max(20, cols - 20);
+          const descText =
+            stringDisplayWidth(m.desc) > maxDesc ? m.desc.slice(0, Math.floor(maxDesc / 2)) + '…' : m.desc;
+          if (selected) {
+            lines.push(`${C.bgSelect}${prefix}${cmdPad}${C.reset}${C.bgSelect} ${descText}${C.reset}`);
+          } else {
+            lines.push(`${prefix}${C.cyan}${cmdPad}${C.reset} ${C.dim}${descText}${C.reset}`);
+          }
+        });
+
+        // Print menu lines below current line without losing prompt cursor position
+        output.write('\n');
+        for (let i = 0; i < lines.length; i++) {
+          output.write(`\x1b[2K${lines[i]}${i < lines.length - 1 ? '\n' : ''}`);
+        }
+        renderedMenuLines = lines.length;
+        // Move cursor back up to prompt line and exact column
+        output.write(`\x1b[${renderedMenuLines}A\r\x1b[${targetCol}G`);
+      } else {
+        output.write(`\r\x1b[${targetCol}G`);
+      }
+    };
+
+    const wasRaw = input.isRaw;
+    input.setRawMode(true);
+    input.resume();
+
+    const finish = (value: string | null) => {
+      clearMenu();
+      input.off('data', onData);
+      input.setRawMode(Boolean(wasRaw));
+      input.pause();
+      output.write('\n');
+      resolve(value);
+    };
+
+    const onData = (rawBuf: Buffer) => {
+      const data = rawBuf.toString('utf8');
+      const chars = toChars(buffer);
+
+      // Handle escape sequences (arrows, home, end, delete)
+      if (data === '\x1b[A') {
+        // Up arrow
+        const matches = filterSlashCommands(buffer);
+        if (matches.length > 0) {
+          menuIndex = (menuIndex - 1 + matches.length) % matches.length;
+        } else if (history.length > 0 && historyIdx > 0) {
+          if (historyIdx === history.length) savedDraft = buffer;
+          historyIdx--;
+          buffer = history[historyIdx];
+          cursor = toChars(buffer).length;
+        }
+        render();
+        return;
+      }
+      if (data === '\x1b[B') {
+        // Down arrow
+        const matches = filterSlashCommands(buffer);
+        if (matches.length > 0) {
+          menuIndex = (menuIndex + 1) % matches.length;
+        } else if (historyIdx < history.length) {
+          historyIdx++;
+          buffer = historyIdx === history.length ? savedDraft : history[historyIdx];
+          cursor = toChars(buffer).length;
+        }
+        render();
+        return;
+      }
+      if (data === '\x1b[D') {
+        if (cursor > 0) cursor--;
+        render();
+        return;
+      }
+      if (data === '\x1b[C') {
+        if (cursor < chars.length) cursor++;
+        render();
+        return;
+      }
+      if (data === '\x1b[3~') {
+        // Forward delete
+        if (cursor < chars.length) {
+          chars.splice(cursor, 1);
+          buffer = chars.join('');
+          render();
+        }
+        return;
+      }
+      if (data === '\x1b') {
+        // Bare Esc: clear slash popup / buffer
+        if (buffer.length > 0) {
+          buffer = '';
+          cursor = 0;
+          menuIndex = 0;
+          render();
+        }
+        return;
+      }
+
+      // Ctrl+C
+      if (data === '\u0003') {
+        if (buffer.length > 0) {
+          buffer = '';
+          cursor = 0;
+          menuIndex = 0;
+          render();
+        } else {
+          finish(null);
+        }
+        return;
+      }
+
+      // Ctrl+D on empty line -> exit
+      if (data === '\u0004' && buffer.length === 0) {
+        finish('/exit');
+        return;
+      }
+
+      // Ctrl+A / Ctrl+E / Ctrl+U
+      if (data === '\u0001') {
+        cursor = 0;
+        render();
+        return;
+      }
+      if (data === '\u0005') {
+        cursor = chars.length;
+        render();
+        return;
+      }
+      if (data === '\u0015') {
+        buffer = '';
+        cursor = 0;
+        render();
+        return;
+      }
+
+      // Tab -> autocomplete selected slash command
+      if (data === '\t') {
+        const matches = filterSlashCommands(buffer);
+        if (matches.length > 0) {
+          buffer = matches[menuIndex].cmd;
+          cursor = toChars(buffer).length;
+          render();
+        }
+        return;
+      }
+
+      // Enter
+      if (data === '\r' || data === '\n') {
+        const matches = filterSlashCommands(buffer);
+        if (matches.length > 0 && buffer.startsWith('/') && !buffer.includes(' ')) {
+          const chosen = matches[menuIndex].cmd;
+          buffer = chosen;
+          cursor = toChars(buffer).length;
+          render();
+          finish(chosen);
+          return;
+        }
+        finish(buffer);
+        return;
+      }
+
+      // Backspace
+      if (data === '\u007f' || data === '\b') {
+        if (cursor > 0) {
+          chars.splice(cursor - 1, 1);
+          cursor--;
+          buffer = chars.join('');
+          menuIndex = 0;
+          render();
+        }
+        return;
+      }
+
+      // Ignore unknown escape sequences
+      if (data.startsWith('\x1b')) return;
+
+      // Normal printable text (including pasted text, fast typing + Enter, or CJK IME commits)
+      const cleaned = data.replace(/\r\n?/g, '\n');
+      if (cleaned.includes('\n')) {
+        const trailingEnter = cleaned.endsWith('\n');
+        const body = trailingEnter ? cleaned.slice(0, -1) : cleaned;
+        if (body.length > 0) {
+          const flat = body.replace(/\n+/g, ' ');
+          const insertChars = toChars(flat);
+          chars.splice(cursor, 0, ...insertChars);
+          cursor += insertChars.length;
+          buffer = chars.join('');
+          menuIndex = 0;
+        }
+        if (trailingEnter && !body.includes('\n')) {
+          const matches = filterSlashCommands(buffer);
+          if (matches.length > 0 && buffer.startsWith('/') && !buffer.includes(' ')) {
+            const chosen = matches[menuIndex].cmd;
+            buffer = chosen;
+            cursor = toChars(buffer).length;
+            render();
+            finish(chosen);
+            return;
+          }
+          render();
+          finish(buffer);
+          return;
+        }
+        render();
+        return;
+      }
+
+      const insertChars = toChars(cleaned);
+      chars.splice(cursor, 0, ...insertChars);
+      cursor += insertChars.length;
+      buffer = chars.join('');
+      menuIndex = 0;
+      render();
+    };
+
+    input.on('data', onData);
+    render();
+  });
+}
+
+async function runDeviceInteractiveMenu(): Promise<boolean> {
+  const rl = readline.createInterface({ input, output });
+  try {
+    const store = loadDevicesStore();
+    const active = getActiveDeviceSummary();
+
+    console.log(`\n${C.bold}${C.cyan}=== Moss 设备管理 (/device) ===${C.reset}`);
+    if (store.devices.length > 0) {
+      console.log('已保存的 RDK / Linux 设备：');
+      store.devices.forEach((d, i) => {
+        const mark = store.defaultDeviceId === d.deviceId ? `${C.green}*${C.reset}` : ' ';
+        console.log(`  ${mark} [${i + 1}] ${d.deviceId.padEnd(16)} ${formatDeviceMask(d)}`);
+      });
+    } else if (active.device) {
+      console.log(`当前来自环境变量：${formatDeviceMask(active.device)}`);
+    } else {
+      console.log(`${C.dim}尚未连接任何板卡（无需手动 export，直接在此添加即可）。${C.reset}`);
+    }
+
+    console.log('\n请选择操作：');
+    console.log('  [1] 添加并连接新设备（填 IP / 用户名 / 掩码密码 + 实时 SSH 验证）');
+    console.log('  [2] 扫描局域网 RDK 设备（/24 SSH 22 端口扫描）');
+    if (store.devices.length > 1) console.log('  [3] 切换默认设备');
+    if (store.devices.length > 0) console.log('  [4] 测试当前设备连通性');
+    if (store.devices.length > 0) console.log('  [5] 删除已保存设备');
+    console.log('  [0] 返回对话');
+
+    const choice = (await rl.question('\n选择 [0-5] (默认 1): ')).trim() || '1';
+    if (choice === '0') return false;
+
+    let prefilledHost = '';
+    if (choice === '2') {
+      const subnetIn = (await rl.question('扫描网段（留空自动探测本机网段 + 192.168.127）: ')).trim();
+      process.stdout.write(`${C.dim}正在扫描局域网 SSH 设备...${C.reset}`);
+      const ips = await scanLanForSshDevices(subnetIn || undefined);
+      console.log(` 发现 ${ips.length} 台。`);
+      if (ips.length === 0) {
+        console.log(`${C.yellow}未发现开放 22 端口的设备，请确认板卡供电与网线/USB 网络连接。${C.reset}`);
+        return false;
+      }
+      ips.forEach((ip, idx) => console.log(`  [${idx + 1}] ${ip}`));
+      const pick = (await rl.question(`选择要连接的设备序号 [1-${ips.length}] (留空返回): `)).trim();
+      if (!pick) return false;
+      const pIdx = Number(pick) - 1;
+      if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx >= ips.length) {
+        console.log(`${C.red}无效序号。${C.reset}`);
+        return false;
+      }
+      prefilledHost = ips[pIdx];
+    }
+
+    if (choice === '1' || prefilledHost) {
+      const host =
+        prefilledHost ||
+        (await rl.question('设备 IP 或主机名 (例如 192.168.127.10): ')).trim();
+      if (!host) {
+        console.log(`${C.yellow}未输入 IP，已取消。${C.reset}`);
+        return false;
+      }
+      const defaultId = `rdk-${host.replace(/[^a-zA-Z0-9]+/g, '-')}`;
+      const deviceId = (await rl.question(`设备别名 (默认 "${defaultId}"): `)).trim() || defaultId;
+      const user = (await rl.question('SSH 用户名 (默认 "root"): ')).trim() || 'root';
+      const portRaw = (await rl.question('SSH 端口 (默认 22): ')).trim() || '22';
+      const port = Number(portRaw) || 22;
+
+      console.log('认证方式：[1] 密码（掩码输入，安全存入 0600 密钥库）  [2] SSH 私钥路径');
+      const authMode = (await rl.question('选择 [1-2] (默认 1): ')).trim() || '1';
+
+      let password: string | undefined;
+      let privateKeyPath: string | undefined;
+      if (authMode === '2') {
+        privateKeyPath = (await rl.question('私钥文件路径 (例如 ~/.ssh/id_ed25519): ')).trim();
+      } else {
+        rl.pause();
+        password = await readSecretMasked('SSH 密码 (hidden): ');
+        rl.resume();
+      }
+
+      process.stdout.write(`${C.dim}正在通过 SSH 验证 ${user}@${host}:${port}...${C.reset}`);
+      const probe = await testDeviceSsh(host, port, user, password, privateKeyPath);
+      if (probe.ok) {
+        console.log(
+          `\n${C.green}✅ 连接成功！${C.reset} 板型: ${probe.model} | 固件: ${probe.firmware ?? 'N/A'}${probe.temp ? ` | CPU 温度: ${probe.temp}` : ''}`,
+        );
+      } else {
+        console.log(`\n${C.red}❌ SSH 验证失败：${probe.error}${C.reset}`);
+        const force = (await rl.question('仍要保存该设备配置吗？[y/N]: ')).trim().toLowerCase();
+        if (force !== 'y' && force !== 'yes') return false;
+      }
+
+      const saved: SavedDevice = {
+        deviceId,
+        host,
+        port,
+        user,
+        kind: probe.model && /rdk|horizon|d-robotics/i.test(probe.model) ? 'rdk' : 'rdk',
+        auth:
+          authMode === '2'
+            ? { method: 'private-key', privateKeyPath }
+            : { method: 'password', passwordEnv: normalizeDeviceSecretKey(deviceId) },
+      };
+      upsertSavedDevice(saved, password, true);
+      console.log(`${C.green}✅ 已保存设备 "${deviceId}" 并设为默认（密码已加密权限落盘至 ~/.re_moss/secrets.env）。${C.reset}`);
+      return true;
+    }
+
+    if (choice === '3' && store.devices.length > 0) {
+      const pick = (await rl.question(`输入要切换的序号 [1-${store.devices.length}] 或设备别名: `)).trim();
+      const idx = Number(pick) - 1;
+      const targetId =
+        Number.isInteger(idx) && idx >= 0 && idx < store.devices.length
+          ? store.devices[idx].deviceId
+          : pick;
+      const switched = switchSavedDevice(targetId);
+      console.log(`${C.green}✅ 已切换默认设备为 "${switched.deviceId}" (${switched.user}@${switched.host})。${C.reset}`);
+      return true;
+    }
+
+    if (choice === '4' && active.device) {
+      process.stdout.write(`${C.dim}正在测试 ${active.device.user}@${active.device.host}...${C.reset}`);
+      const res = await testDeviceSsh(
+        active.device.host,
+        active.device.port,
+        active.device.user,
+        active.password,
+        active.device.auth.privateKeyPath,
+      );
+      if (res.ok) {
+        console.log(
+          `\n${C.green}✅ 在线正常！${C.reset} ${res.model} | 固件 ${res.firmware ?? 'N/A'}${res.temp ? ` | CPU ${res.temp}` : ''}`,
+        );
+      } else {
+        console.log(`\n${C.red}❌ 连接失败：${res.error}${C.reset}`);
+      }
+      return false;
+    }
+
+    if (choice === '5' && store.devices.length > 0) {
+      const pick = (await rl.question(`输入要删除的序号 [1-${store.devices.length}] 或设备别名: `)).trim();
+      const idx = Number(pick) - 1;
+      const targetId =
+        Number.isInteger(idx) && idx >= 0 && idx < store.devices.length
+          ? store.devices[idx].deviceId
+          : pick;
+      removeSavedDevice(targetId);
+      console.log(`${C.green}✅ 已删除设备 "${targetId}" 及其本地密码。${C.reset}`);
+      return true;
+    }
+
+    return false;
+  } finally {
+    rl.close();
+  }
+}
+
+async function runModelInteractiveMenu(currentProfile: ModelProfile | null): Promise<boolean> {
+  const rl = readline.createInterface({ input, output });
+  try {
+    const store = loadModelsStore();
+    console.log(`\n${C.bold}${C.cyan}=== Moss 模型与 API 配置 (/model) ===${C.reset}`);
+    if (store.profiles.length > 0) {
+      console.log('已保存的模型配置：');
+      store.profiles.forEach((p, i) => {
+        const mark = store.defaultProfile === p.name ? `${C.green}*${C.reset}` : ' ';
+        const { apiKey } = resolveApiKey(p.auth);
+        console.log(
+          `  ${mark} [${i + 1}] ${p.name.padEnd(16)} ${p.model.padEnd(24)} (${p.resolvedProtocol ?? p.protocol}) key=${maskSecret(apiKey)}`,
+        );
+      });
+    } else {
+      console.log(`${C.dim}尚未配置模型。${C.reset}`);
+    }
+
+    console.log('\n请选择操作：');
+    console.log('  [a] 新增 / 配置模型（选预设、填 Base URL、掩码填 API Key、选模型 + 探活）');
+    if (currentProfile) {
+      console.log(`  [m] 在当前网关快速切换模型 ID（当前: ${currentProfile.model}）`);
+    }
+    if (store.profiles.length > 1) {
+      console.log(`  [1-${store.profiles.length}] 输入序号直接切换已保存的模型配置`);
+    }
+    console.log('  [0] 返回对话');
+
+    const ans = (await rl.question('\n选择 (默认 a): ')).trim() || 'a';
+    if (ans === '0') return false;
+
+    if (ans.toLowerCase() === 'a') {
+      rl.close();
+      const created = await runModelWizard();
+      return Boolean(created);
+    }
+
+    if (ans.toLowerCase() === 'm' && currentProfile) {
+      const { apiKey } = resolveApiKey(currentProfile.auth);
+      process.stdout.write(`${C.dim}正在从当前网关拉取可用模型列表...${C.reset}`);
+      const models = await fetchAvailableModels(currentProfile.baseUrl, apiKey, currentProfile);
+      if (models.length > 0) {
+        console.log(` 找到 ${models.length} 个（展示前 16 个）：`);
+        console.log(`  ${models.slice(0, 16).join(', ')}`);
+      } else {
+        console.log(' 未返回列表，请直接输入模型 ID。');
+      }
+      const nextModel = (await rl.question(`新模型 ID (当前 ${currentProfile.model}): `)).trim();
+      if (!nextModel) return false;
+      upsertModelProfile(
+        {
+          ...currentProfile,
+          model: nextModel,
+          updatedAt: new Date().toISOString(),
+        },
+        true,
+      );
+      console.log(`${C.green}✅ 已切换模型为 "${nextModel}"，正在热重载 Moss 引擎...${C.reset}`);
+      return true;
+    }
+
+    const idx = Number(ans) - 1;
+    if (Number.isInteger(idx) && idx >= 0 && idx < store.profiles.length) {
+      const picked = store.profiles[idx];
+      setDefaultProfile(picked.name);
+      console.log(`${C.green}✅ 已切换到配置 "${picked.name}" (${picked.model})，正在热重载 Moss 引擎...${C.reset}`);
+      return true;
+    }
+
+    return false;
+  } finally {
+    try {
+      rl.close();
+    } catch {}
+  }
+}
+
+export interface MossTuiOptions {
+  profileName?: string;
+  modelOverride?: string;
+  baseUrlOverride?: string;
+  protocolOverride?: 'auto' | 'responses' | 'chat_completions';
+  reasoningOverride?: 'low' | 'medium' | 'high';
+  useChatGptAuth?: boolean;
+  autoApproveDevice?: boolean;
+  cwd?: string;
+}
+
+export async function runMossTui(opts: MossTuiOptions): Promise<number> {
+  const cwd = opts.cwd || process.cwd();
+  const engine = new MossEngineClient();
+  const history: string[] = [];
+
+  let activeProfile: ModelProfile | null = opts.useChatGptAuth
+    ? null
+    : resolveActiveProfile({
+        profileName: opts.profileName,
+        modelOverride: opts.modelOverride,
+        baseUrlOverride: opts.baseUrlOverride,
+        protocolOverride: opts.protocolOverride,
+        reasoningOverride: opts.reasoningOverride,
+      });
+
+  let activeBoardLabel = '';
+  let lastTokens = 0;
+  let busy = false;
+  let streamedAnyText = false;
+  let spinnerTimer: NodeJS.Timeout | null = null;
+  const spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+  let spinnerIdx = 0;
+
+  const stopSpinner = () => {
+    if (spinnerTimer) {
+      clearInterval(spinnerTimer);
+      spinnerTimer = null;
+      output.write('\r\x1b[2K');
+    }
+  };
+
+  const startSpinner = (label: string) => {
+    stopSpinner();
+    if (!output.isTTY) return;
+    spinnerIdx = 0;
+    spinnerTimer = setInterval(() => {
+      const f = spinnerFrames[spinnerIdx++ % spinnerFrames.length];
+      output.write(`\r\x1b[2K${C.cyan}${f}${C.reset} ${C.dim}${label}${C.reset}`);
+    }, 90);
+  };
+
+  const printBanner = () => {
+    const dev = getActiveDeviceSummary();
+    const modelLabel = activeProfile
+      ? `${activeProfile.model} (${activeProfile.name})`
+      : opts.useChatGptAuth
+        ? 'account-default'
+        : `${C.yellow}未配置 — 输入 /model 设置${C.reset}`;
+    const deviceLabel = dev.device
+      ? `${C.green}●${C.reset} ${dev.device.user}@${dev.device.host}${activeBoardLabel ? ` · ${activeBoardLabel}` : ''}`
+      : `${C.dim}○ 未连接 — 输入 /device 扫描或连接板卡${C.reset}`;
+
+    const width = 68;
+    const hr = '─'.repeat(width);
+    const boxLine = (plainText: string, styledText: string) => {
+      const pad = Math.max(0, width - 2 - stringDisplayWidth(plainText));
+      return `${C.cyan}│${C.reset} ${styledText}${' '.repeat(pad)} ${C.cyan}│${C.reset}`;
+    };
+
+    console.log(`\n${C.cyan}╭${hr}╮${C.reset}`);
+    console.log(
+      boxLine(
+        `>_ MOSS  v${MOSS_VERSION}  ·  RDK Robotics Agent`,
+        `${C.bold}${C.cyan}>_ MOSS${C.reset}  ${C.dim}v${MOSS_VERSION}  ·  RDK Robotics Agent${C.reset}`,
+      ),
+    );
+    console.log(
+      boxLine(
+        `Model : ${activeProfile ? `${activeProfile.model} (${activeProfile.name})` : opts.useChatGptAuth ? 'account-default' : '未配置 — 输入 /model 设置'}`,
+        `${C.dim}Model :${C.reset} ${modelLabel}`,
+      ),
+    );
+    console.log(
+      boxLine(
+        `Device: ${dev.device ? `● ${dev.device.user}@${dev.device.host}${activeBoardLabel ? ` · ${activeBoardLabel}` : ''}` : '○ 未连接 — 输入 /device 扫描或连接板卡'}`,
+        `${C.dim}Device:${C.reset} ${deviceLabel}`,
+      ),
+    );
+    console.log(
+      boxLine(
+        `Tools : 16 RDK MCP tools · rdk-board-diagnostics skill`,
+        `${C.dim}Tools :${C.reset} 16 RDK MCP tools · rdk-board-diagnostics skill`,
+      ),
+    );
+    console.log(`${C.cyan}╰${hr}╯${C.reset}`);
+    console.log(`${C.dim}输入 / 弹出命令提示 (/model /device /key /probe /tools /skills /doctor /help)${C.reset}\n`);
+  };
+
+  const bootEngine = async () => {
+    activeProfile = opts.useChatGptAuth
+      ? null
+      : resolveActiveProfile({
+          profileName: opts.profileName,
+          modelOverride: opts.modelOverride,
+          baseUrlOverride: opts.baseUrlOverride,
+          protocolOverride: opts.protocolOverride,
+          reasoningOverride: opts.reasoningOverride,
+        });
+
+    if (!opts.useChatGptAuth && !activeProfile) {
+      return;
+    }
+
+    startSpinner('正在启动 Moss 引擎与 RDK MCP 工具层...');
+    try {
+      await engine.start({
+        profile: activeProfile,
+        useChatGptAuth: opts.useChatGptAuth,
+        autoApproveDevice: opts.autoApproveDevice,
+        cwd,
+        approvalPolicy: 'on-request',
+        sandbox: 'workspace-write',
+      });
+      stopSpinner();
+    } catch (err) {
+      stopSpinner();
+      const msg = (err instanceof Error ? err.message : String(err)).replace(/codex/gi, 'Moss');
+      console.error(`${C.red}Moss 引擎启动失败：${msg}${C.reset}`);
+      console.log(`${C.dim}请输入 /model 检查模型与 API Key 配置。${C.reset}\n`);
+    }
+  };
+
+  // Wire engine events
+  let turnDoneResolver: (() => void) | null = null;
+
+  engine.on('delta', (text: string) => {
+    stopSpinner();
+    if (!streamedAnyText) {
+      output.write(`\n${C.cyan}${C.bold}Moss ▸${C.reset} `);
+      streamedAnyText = true;
+    }
+    output.write(text);
+  });
+
+  engine.on('tool', (ev: ToolEvent) => {
+    stopSpinner();
+    if (streamedAnyText) {
+      output.write('\n');
+      streamedAnyText = false;
+    }
+    if (ev.status === 'started') {
+      const detail = ev.detail ? ` ${C.dim}${ev.detail}${C.reset}` : '';
+      console.log(`  ${C.yellow}⚙${C.reset} ${C.bold}${ev.name}${C.reset}${detail}`);
+      startSpinner(`执行 ${ev.name}...`);
+    } else if (ev.status === 'completed') {
+      console.log(`  ${C.green}✓${C.reset} ${C.dim}${ev.name} 完成${C.reset}`);
+      startSpinner('Moss 正在整理结果...');
+    } else {
+      console.log(`  ${C.red}✗${C.reset} ${ev.name} 失败`);
+    }
+  });
+
+  engine.on('approval', async (req: ApprovalRequestEvent) => {
+    stopSpinner();
+    if (streamedAnyText) {
+      output.write('\n');
+      streamedAnyText = false;
+    }
+    console.log(`\n${C.yellow}${C.bold}⚠ Moss 请求操作确认 [${req.title}]${C.reset}`);
+    console.log(`  ${req.detail}`);
+    const rl = readline.createInterface({ input, output });
+    try {
+      const ans = (await rl.question('  允许执行？[y=允许本次 / a=本会话放行 / n=拒绝] (默认 y): '))
+        .trim()
+        .toLowerCase();
+      if (ans === 'n' || ans === 'no') {
+        engine.respondApproval(req.rpcId, req.method, 'deny');
+        console.log(`  ${C.red}已拒绝。${C.reset}`);
+      } else if (ans === 'a' || ans === 'always') {
+        engine.respondApproval(req.rpcId, req.method, 'session');
+        console.log(`  ${C.green}已本会话放行。${C.reset}`);
+      } else {
+        engine.respondApproval(req.rpcId, req.method, 'allow');
+        console.log(`  ${C.green}已允许本次。${C.reset}`);
+      }
+      startSpinner('Moss 继续执行中...');
+    } finally {
+      rl.close();
+    }
+  });
+
+  engine.on('tokens', (total: number) => {
+    lastTokens = total;
+  });
+
+  engine.on('turnCompleted', (info: { status: string; error: string | null }) => {
+    stopSpinner();
+    if (streamedAnyText) {
+      output.write('\n');
+      streamedAnyText = false;
+    }
+    if (info.error) {
+      console.log(`${C.red}✖ ${info.error.replace(/codex/gi, 'Moss')}${C.reset}`);
+    }
+    if (lastTokens > 0) {
+      console.log(`${C.dim}  (tokens: ${lastTokens.toLocaleString()})${C.reset}`);
+    }
+    console.log('');
+    busy = false;
+    const r = turnDoneResolver;
+    turnDoneResolver = null;
+    r?.();
+  });
+
+  // Interrupt turn on Ctrl+C while busy
+  const onSigInt = () => {
+    if (busy) {
+      stopSpinner();
+      console.log(`\n${C.yellow}正在中断当前任务...${C.reset}`);
+      void engine.interruptTurn();
+    }
+  };
+  process.on('SIGINT', onSigInt);
+
+  try {
+    printBanner();
+
+    // First-time onboarding: if no model configured yet, offer instant /model setup right inside Moss!
+    if (!opts.useChatGptAuth && !activeProfile && input.isTTY) {
+      console.log(`${C.yellow}首次使用 Moss：先用 30 秒配置你的大模型（Base URL + API Key + Model）${C.reset}`);
+      const created = await runModelWizard();
+      if (created) {
+        activeProfile = created;
+      }
+    }
+
+    await bootEngine();
+
+    // Main REPL loop
+    for (;;) {
+      const promptStr = `${C.bold}${C.cyan}moss${C.reset}${C.dim} ❯ ${C.reset}`;
+      const rawLine = await readPromptWithSlashMenu(promptStr, history);
+      if (rawLine === null) {
+        console.log(`${C.dim}再见！${C.reset}`);
+        break;
+      }
+      const line = rawLine.trim();
+      if (!line) continue;
+
+      if (history[history.length - 1] !== line) {
+        history.push(line);
+      }
+
+      // Handle slash commands locally (never sent to LLM!)
+      if (line.startsWith('/')) {
+        const [cmd, ...rest] = line.split(/\s+/);
+        const lower = cmd.toLowerCase();
+
+        if (lower === '/exit' || lower === '/quit') {
+          console.log(`${C.dim}正在退出 Moss...${C.reset}`);
+          break;
+        }
+
+        if (lower === '/help') {
+          console.log(`\n${C.bold}${C.cyan}Moss 斜杠命令：${C.reset}`);
+          for (const s of SLASH_COMMANDS) {
+            console.log(`  ${C.cyan}${s.cmd.padEnd(10)}${C.reset} ${s.desc}`);
+          }
+          console.log(`${C.dim}\n提示：输入框打 / 即实时弹出候选；↑/↓ 选命令，Tab 补全，Enter 执行；生成时按 Ctrl+C 中断。${C.reset}\n`);
+          continue;
+        }
+
+        if (lower === '/model' || lower === '/provider') {
+          const changed = await runModelInteractiveMenu(activeProfile);
+          if (changed) {
+            // Clear one-shot CLI overrides so newly picked profile takes effect immediately
+            opts.profileName = undefined;
+            opts.modelOverride = undefined;
+            opts.baseUrlOverride = undefined;
+            await bootEngine();
+            printBanner();
+          }
+          continue;
+        }
+
+        if (lower === '/key') {
+          if (!activeProfile) {
+            console.log(`${C.yellow}尚未配置模型，请先运行 /model。${C.reset}\n`);
+            continue;
+          }
+          const updated = await runModelKeyWizard(activeProfile);
+          if (updated) {
+            await bootEngine();
+            printBanner();
+          }
+          continue;
+        }
+
+        if (lower === '/device' || lower === '/connect') {
+          const changed = await runDeviceInteractiveMenu();
+          if (changed) {
+            const dev = getActiveDeviceSummary();
+            if (dev.device) {
+              const p = await testDeviceSsh(
+                dev.device.host,
+                dev.device.port,
+                dev.device.user,
+                dev.password,
+                dev.device.auth.privateKeyPath,
+              );
+              activeBoardLabel = p.ok ? `${p.model || 'RDK'}${p.temp ? ` ${p.temp}` : ''}` : '';
+            } else {
+              activeBoardLabel = '';
+            }
+            console.log(`${C.dim}正在同步设备配置到 Moss 工具层...${C.reset}`);
+            await bootEngine();
+            printBanner();
+          }
+          continue;
+        }
+
+        if (lower === '/tools') {
+          const statuses = engine.mcpStatuses;
+          console.log(`\n${C.bold}${C.cyan}Moss 已挂载工具层（16 个零登录工具）：${C.reset}`);
+          console.log(
+            `  • ${C.bold}rdk-device${C.reset} [${statuses['rdk-device'] || 'configured'}] (10): device_list, device_connect, device_exec, device_process, device_file_read, device_file_write, device_sync, device_probe, device_fleet_probe, schematic_read`,
+          );
+          console.log(
+            `  • ${C.bold}rdk-docs${C.reset}   [${statuses['rdk-docs'] || 'configured'}] (6):  list_manuals, list_toc, search_docs, get_page, search_skills, get_skill\n`,
+          );
+          continue;
+        }
+
+        if (lower === '/skills') {
+          const assets = resolveReMossAssets();
+          console.log(`\n${C.bold}${C.cyan}Moss 已加载 Skill：${C.reset}`);
+          console.log(
+            `  • ${C.green}rdk-board-diagnostics${C.reset} (本地 5 关验活 · 全系 RDK 通用诊断) — ${assets.skillsDir}/rdk-board-diagnostics/SKILL.md`,
+          );
+          console.log(
+            `  • ${C.cyan}rdk-docs 官方动态 Skill 库${C.reset} (28+ 官方 Skill，按需只读检索)\n`,
+          );
+          continue;
+        }
+
+        if (lower === '/doctor') {
+          const assets = resolveReMossAssets();
+          const dev = getActiveDeviceSummary();
+          console.log(`\n${C.bold}${C.cyan}=== Moss 运行环境体检 ===${C.reset}`);
+          console.log(`  ${engine.isRunning ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} Moss 引擎状态 : ${engine.isRunning ? '运行中 (JSON-RPC ready)' : '未启动'}`);
+          console.log(`  ${fs.existsSync(assets.mcpEntry) ? `${C.green}✅${C.reset}` : `${C.red}❌${C.reset}`} RDK 设备 MCP  : ${assets.mcpEntry}`);
+          console.log(`  ${fs.existsSync(assets.protocolFile) ? `${C.green}✅${C.reset}` : `${C.red}❌${C.reset}`} 全局运行协议  : ${assets.protocolFile}`);
+          console.log(`  ${fs.existsSync(`${assets.skillsDir}/rdk-board-diagnostics/SKILL.md`) ? `${C.green}✅${C.reset}` : `${C.red}❌${C.reset}`} 本地诊断 Skill: rdk-board-diagnostics`);
+          console.log(`  ${activeProfile ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} 当前大模型    : ${activeProfile ? `${activeProfile.model} (${activeProfile.name})` : '未配置 (运行 /model)'}`);
+          console.log(`  ${dev.device ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} 当前 RDK 设备 : ${dev.device ? formatDeviceMask(dev.device) : '未连接 (运行 /device)'}\n`);
+          continue;
+        }
+
+        if (lower === '/new' || lower === '/clear') {
+          lastTokens = 0;
+          if (engine.isRunning) {
+            await engine.newThread({
+              model: activeProfile?.model,
+              cwd,
+              approvalPolicy: 'on-request',
+              sandbox: 'workspace-write',
+            });
+          }
+          output.write('\x1b[2J\x1b[H');
+          printBanner();
+          console.log(`${C.green}✓ 已开启全新 Moss 对话。${C.reset}\n`);
+          continue;
+        }
+
+        if (lower === '/probe') {
+          if (!engine.isRunning) {
+            console.log(`${C.yellow}请先用 /model 配置模型。${C.reset}\n`);
+            continue;
+          }
+          const promptText =
+            rest.length > 0
+              ? `请对当前 RDK 设备执行只读探测：${rest.join(' ')}`
+              : '请用只读探针查一下当前默认 RDK 设备的型号、固件、温度、BPU 占用、内存、磁盘、相机和 ROS 状态，给出简洁报告。';
+          busy = true;
+          streamedAnyText = false;
+          startSpinner('Moss 正在探测板卡...');
+          await new Promise<void>((res) => {
+            turnDoneResolver = res;
+            engine.sendTurn(promptText).catch((err) => {
+              stopSpinner();
+              console.error(`${C.red}发送失败：${err instanceof Error ? err.message : String(err)}${C.reset}\n`);
+              busy = false;
+              turnDoneResolver = null;
+              res();
+            });
+          });
+          continue;
+        }
+
+        console.log(`${C.yellow}未知命令 "${cmd}"，输入 / 查看全部可用命令。${C.reset}\n`);
+        continue;
+      }
+
+      // Regular chat turn
+      if (!engine.isRunning) {
+        console.log(`${C.yellow}请先输入 /model 配置一个大模型（或 /doctor 检查状态）。${C.reset}\n`);
+        continue;
+      }
+
+      busy = true;
+      streamedAnyText = false;
+      startSpinner('Moss 正在思考...');
+      await new Promise<void>((res) => {
+        turnDoneResolver = res;
+        engine.sendTurn(line).catch((err) => {
+          stopSpinner();
+          console.error(`${C.red}发送失败：${err instanceof Error ? err.message : String(err)}${C.reset}\n`);
+          busy = false;
+          turnDoneResolver = null;
+          res();
+        });
+      });
+    }
+
+    return 0;
+  } finally {
+    stopSpinner();
+    process.off('SIGINT', onSigInt);
+    await engine.stop();
+  }
+}

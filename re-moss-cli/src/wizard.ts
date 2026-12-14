@@ -69,7 +69,7 @@ function parseOptionalNumber(raw: string): number | undefined {
 export async function runModelWizard(): Promise<ModelProfile | null> {
   const rl = readline.createInterface({ input, output });
   try {
-    console.log('\n=== re-moss Model Configuration Wizard ===\n');
+    console.log('\n=== Moss 模型配置向导 ===\n');
     console.log('Select a model provider preset:');
     MODEL_PRESETS.forEach((p, i) => {
       console.log(`  [${i + 1}] ${p.label} — ${p.hint}`);
@@ -247,7 +247,7 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
 export async function runModelKeyWizard(profile: ModelProfile): Promise<ModelProfile | null> {
   const rl = readline.createInterface({ input, output });
   try {
-    console.log(`\n=== Rotate API Key for "${profile.name}" (${profile.model} @ ${profile.baseUrl}) ===\n`);
+    console.log(`\n=== Moss 更换 API Key: "${profile.name}" (${profile.model} @ ${profile.baseUrl}) ===\n`);
     rl.pause();
     const newKey = await readSecretMasked('New API Key (hidden): ');
     rl.resume();

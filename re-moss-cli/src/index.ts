@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import { findCodexBinary, launchCodexWithReMoss, resolveReMossAssets } from './codex-launcher.js';
+import {
+  formatDeviceMask,
+  getActiveDeviceSummary,
+  loadDevicesStore,
+  scanLanForSshDevices,
+} from './device-store.js';
 import { getPreset, isPresetId } from './presets.js';
 import { probeModelProfile } from './probe.js';
 import {
@@ -20,6 +26,7 @@ import {
   upsertModelProfile,
   validateProfileName,
 } from './store.js';
+import { runMossTui } from './tui.js';
 import type {
   AuthReference,
   ModelProfile,
@@ -30,11 +37,11 @@ import type {
 import { runModelKeyWizard, runModelWizard } from './wizard.js';
 
 function printHelp(): void {
-  console.log(`re-moss — Standalone RDK Robotics CLI Agent (powered by Codex + 16 verified RDK tools)
+  console.log(`Moss (re-moss v0.2.0) — Standalone RDK Robotics CLI Agent
 
 Usage:
-  re-moss [options] [codex args...]       Launch interactive Codex with active model profile & RDK MCP
-  re-moss exec [options] "<prompt>"       Run a non-interactive task via Codex
+  re-moss [options]                       Launch interactive Moss TUI (type / for /model, /device, /key, /probe...)
+  re-moss exec [options] "<prompt>"       Run a non-interactive task
   re-moss model add [flags]               Interactive wizard (or non-interactive with --base-url & --model)
   re-moss model list                      List configured model profiles (keys always masked)
   re-moss model show [name]               Show full non-secret details for a profile
@@ -42,7 +49,8 @@ Usage:
   re-moss model key [name]                Rotate/update API key for a profile (masked prompt + live probe)
   re-moss model test [name]               Live connectivity, protocol & tool-calling probe
   re-moss model remove <name>             Remove a model profile (and its stored secret)
-  re-moss doctor                          Verify Codex binary, RDK MCP, protocol, skill & active model
+  re-moss device list | scan              List saved RDK boards or scan local /24 LAN
+  re-moss doctor                          Verify Moss runtime, RDK MCP, protocol, skill, model & device
 
 Launch Options:
   -p, --profile <name>                    Use a specific model profile for this run
@@ -50,26 +58,7 @@ Launch Options:
   --base-url <url>                        Override base URL for this run
   --protocol <auto|responses|chat_completions>
   --reasoning <low|medium|high>           Override reasoning effort
-  --use-chatgpt-auth                      Use existing ~/.codex/auth.json ChatGPT login instead of custom profile
-  --auto-approve-device                   Approve rdk-device writes automatically (default: "writes" prompts on mutations)
-
-Model Add Flags (for non-interactive setup):
-  --name <name>                           Profile name
-  --preset <openai|ark|dashscope|deepseek|openrouter|ollama|lmstudio|custom>
-  --base-url <url>                        API base URL
-  --model <id>                            Model ID
-  --api-key <key>                         Store key in ~/.re_moss/secrets.env (0600)
-  --api-key-env <VAR>                     Reference environment variable name instead of storing key
-  --no-auth                               No API key (e.g. local Ollama)
-  --protocol <auto|responses|chat_completions>
-  --reasoning <low|medium|high>
-  --temperature <num>
-  --max-tokens <int>
-  --context-window <int>
-  --header <Key=Value>                    Repeatable custom HTTP header
-  --env-header <Key=ENV_VAR>              Repeatable header sourced from env var
-  --no-probe                              Skip live probe when saving
-  --default                               Set as default profile
+  --auto-approve-device                   Approve rdk-device writes automatically (default: prompts on mutations)
 `);
 }
 
@@ -366,10 +355,10 @@ function handleDoctor(): void {
   };
 
   try {
-    const bin = findCodexBinary();
-    check('Codex CLI binary', true, bin.display);
+    findCodexBinary();
+    check('Moss engine runtime', true, 'bundled runtime ready');
   } catch (err) {
-    check('Codex CLI binary', false, err instanceof Error ? err.message : String(err));
+    check('Moss engine runtime', false, err instanceof Error ? err.message : String(err));
   }
 
   check('rdk-device-mcp dist', fs.existsSync(assets.mcpEntry), assets.mcpEntry);
@@ -392,11 +381,47 @@ function handleDoctor(): void {
     check(
       'Active model profile',
       true,
-      `none in ${getReMossHome()} (will prompt wizard on launch or use --use-chatgpt-auth)`,
+      `none in ${getReMossHome()} (configure interactively via /model inside Moss)`,
     );
   }
 
+  const dev = getActiveDeviceSummary();
+  check(
+    'Active RDK device',
+    true,
+    dev.device ? formatDeviceMask(dev.device) : 'none (configure interactively via /device inside Moss)',
+  );
+
   if (!ok) process.exit(1);
+}
+
+async function handleDeviceCommand(argv: string[]): Promise<void> {
+  const sub = argv[0] || 'list';
+  if (sub === 'list') {
+    const store = loadDevicesStore();
+    if (store.devices.length === 0) {
+      const envDev = getActiveDeviceSummary();
+      if (envDev.device) {
+        console.log(`Active device (env): ${formatDeviceMask(envDev.device)}`);
+      } else {
+        console.log('No saved devices. Launch `re-moss` and run `/device` to scan or add a board.');
+      }
+      return;
+    }
+    for (const d of store.devices) {
+      const def = store.defaultDeviceId === d.deviceId ? '*' : ' ';
+      console.log(`${def} ${d.deviceId.padEnd(18)} ${formatDeviceMask(d)}`);
+    }
+    return;
+  }
+  if (sub === 'scan') {
+    console.log('Scanning local /24 network for SSH port 22 devices...');
+    const ips = await scanLanForSshDevices(argv[1]);
+    if (ips.length === 0) console.log('No SSH devices found.');
+    else ips.forEach((ip) => console.log(`  - ${ip}`));
+    return;
+  }
+  throw new Error(`Unknown device subcommand: ${sub}. Use "list" or "scan" (or /device inside Moss).`);
 }
 
 async function main(): Promise<void> {
@@ -411,12 +436,16 @@ async function main(): Promise<void> {
     await handleModelCommand(argv.slice(1));
     return;
   }
+  if (first === 'device' || first === 'devices') {
+    await handleDeviceCommand(argv.slice(1));
+    return;
+  }
   if (first === 'doctor') {
     handleDoctor();
     return;
   }
 
-  // Parse re-moss launcher options before forwarding remaining args to Codex
+  // Parse Moss launcher options before deciding TUI vs non-interactive exec
   let profileName: string | undefined;
   let modelOverride: string | undefined;
   let baseUrlOverride: string | undefined;
@@ -424,7 +453,7 @@ async function main(): Promise<void> {
   let reasoningOverride: ReasoningEffort | undefined;
   let useChatGptAuth = false;
   let autoApproveDevice = false;
-  const codexArgs: string[] = [];
+  const forwardArgs: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -435,9 +464,24 @@ async function main(): Promise<void> {
     else if (a === '--reasoning') reasoningOverride = argv[++i] as ReasoningEffort;
     else if (a === '--use-chatgpt-auth') useChatGptAuth = true;
     else if (a === '--auto-approve-device') autoApproveDevice = true;
-    else codexArgs.push(a);
+    else forwardArgs.push(a);
   }
 
+  // Default interactive mode: launch 100% Moss-branded TUI with live `/` commands
+  if (forwardArgs.length === 0) {
+    const exitCode = await runMossTui({
+      profileName,
+      modelOverride,
+      baseUrlOverride,
+      protocolOverride,
+      reasoningOverride,
+      useChatGptAuth,
+      autoApproveDevice,
+    });
+    process.exit(exitCode);
+  }
+
+  // Non-interactive subcommands (e.g. `re-moss exec "..."`)
   let profile = useChatGptAuth
     ? null
     : resolveActiveProfile({
@@ -449,22 +493,16 @@ async function main(): Promise<void> {
       });
 
   if (!useChatGptAuth && !profile) {
-    if (process.stdin.isTTY) {
-      console.log('No model profile configured yet. Starting first-time setup wizard...');
-      profile = await runModelWizard();
-      if (!profile) process.exit(1);
-    } else {
-      throw new Error(
-        'No model profile configured. Run "re-moss model add" or pass --use-chatgpt-auth / RE_MOSS_BASE_URL + RE_MOSS_MODEL.',
-      );
-    }
+    throw new Error(
+      'No model profile configured. Launch `re-moss` and run `/model`, or run `re-moss model add`.',
+    );
   }
 
   const exitCode = await launchCodexWithReMoss({
     profile,
     useChatGptAuth,
     autoApproveDevice,
-    codexArgs,
+    codexArgs: forwardArgs,
   });
   process.exit(exitCode);
 }

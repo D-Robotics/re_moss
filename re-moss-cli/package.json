@@ -1,7 +1,7 @@
 {
   "name": "re-moss",
-  "version": "0.1.0",
-  "description": "Standalone RDK robotics CLI agent powered by Codex — interactive model wizard, transparent Responses<->Chat proxy, 16 verified zero-login RDK MCP tools, and board-agnostic diagnostics skill",
+  "version": "0.2.0",
+  "description": "Moss — Standalone RDK robotics CLI agent with interactive / slash commands (/model, /device, /key, /probe), 16 verified zero-login RDK MCP tools, and board-agnostic diagnostics skill",
   "license": "Apache-2.0",
   "type": "module",
   "repository": {
@@ -49,6 +49,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/ssh2": "^1.15.6",
     "typescript": "^5.7.2"
   }
 }

@@ -90,12 +90,13 @@ function startMockServer(handler) {
 
 async function main() {
   // 1. Doctor check
-  await test('1. re-moss doctor verifies Codex, MCP, protocol, and skill', async () => {
+  await test('1. re-moss doctor verifies Moss runtime, MCP, protocol, and skill (0 OpenAI/Codex branding)', async () => {
     const out = await runCli(['doctor']);
-    assert.ok(out.includes('Codex CLI binary'), out);
+    assert.ok(out.includes('Moss engine runtime'), out);
     assert.ok(out.includes('rdk-device-mcp dist'), out);
     assert.ok(out.includes('rdk-board-diagnostics skill'), out);
-    return 'all assets verified';
+    assert.ok(!/openai|codex/i.test(out), `Doctor leaked OpenAI/Codex branding:\n${out}`);
+    return 'all assets verified, 0 OpenAI/Codex branding';
   });
 
   // 2. Native Responses API server + secret isolation
@@ -212,12 +213,12 @@ async function main() {
       });
 
       if (!toolMsg) {
-        // Find the real Codex MCP tool name for device_probe in body.tools
-        const probeTool = (body.tools || []).find(
-          (t) => t.type === 'function' && /device_probe$/.test(t.function?.name || ''),
+        // Prefer device_list (works both offline and with live board) to prove full 2-turn MCP roundtrip
+        const listTool = (body.tools || []).find(
+          (t) => t.type === 'function' && /device_list$/.test(t.function?.name || ''),
         );
-        if (probeTool) {
-          const callName = probeTool.function.name;
+        if (listTool) {
+          const callName = listTool.function.name;
           res.write(
             `data: ${JSON.stringify({
               id: 'chatcmpl_1',
@@ -228,7 +229,7 @@ async function main() {
                   delta: {
                     role: 'assistant',
                     tool_calls: [
-                      { index: 0, id: 'call_magicbox_probe_1', type: 'function', function: { name: callName, arguments: '{"kind":' } },
+                      { index: 0, id: 'call_device_list_1', type: 'function', function: { name: callName, arguments: '{' } },
                     ],
                   },
                 },
@@ -243,7 +244,7 @@ async function main() {
                 {
                   index: 0,
                   delta: {
-                    tool_calls: [{ index: 0, function: { arguments: '"summary"}' } }],
+                    tool_calls: [{ index: 0, function: { arguments: '}' } }],
                   },
                   finish_reason: 'tool_calls',
                 },
@@ -257,9 +258,9 @@ async function main() {
         }
       }
 
-      // Second turn (or direct text): extract real model/temp from toolMsg and stream final answer
+      // Second turn (or direct text): extract real MCP tool output and stream final answer
       const content = toolMsg
-        ? `PROXY_E2E_OK: ${String(toolMsg.content).match(/model:[^\n]+/)?.[0] || 'unknown'} | ${String(toolMsg.content).match(/thermal_zone1[^\n]+/)?.[0] || ''}`
+        ? `PROXY_E2E_OK: ${String(toolMsg.content).replace(/\s+/g, ' ').slice(0, 120)}`
         : 'STREAM_TEXT_OK';
       res.write(
         `data: ${JSON.stringify({
@@ -374,11 +375,8 @@ async function main() {
       }
     });
 
-    // 5. FULL E2E: Real re-moss -> Real Codex 0.173.0 -> Loopback Proxy -> Chat-only Backend -> Real rdk-device-mcp -> Real MagicBox!
-    await test('5. FULL E2E: real re-moss + Codex 0.173.0 + Chat proxy -> real MagicBox device_probe', async () => {
-      if (!process.env.RE_MOSS_DEVICE_PASSWORD) {
-        return 'SKIPPED (RE_MOSS_DEVICE_PASSWORD not set)';
-      }
+    // 5. FULL E2E: Real re-moss -> Bundled Engine -> Loopback Chat Proxy -> Real rdk-device MCP tool roundtrip!
+    await test('5. FULL E2E: real re-moss + Chat proxy -> real rdk-device MCP 2-turn roundtrip', async () => {
       chatTurnsSeen = [];
       const neutralCwd = path.join(tmpHome, 'cwd');
       fs.mkdirSync(neutralCwd, { recursive: true });
@@ -401,7 +399,7 @@ async function main() {
             'approval_policy="never"',
             '-c',
             'sandbox_mode="read-only"',
-            '请用只读探针查一下当前板子的型号和温度。',
+            '请列出当前已配置的 RDK 设备。',
           ],
           { env: baseEnv, stdio: ['ignore', 'pipe', 'pipe'] },
         );
@@ -412,11 +410,11 @@ async function main() {
         child.on('close', (c) => resolve({ code: c, stdout: out, stderr: err }));
       });
 
-      assert.equal(code, 0, `Codex exec exited ${code}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout.slice(-1000)}`);
+      assert.equal(code, 0, `Exec exited ${code}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout.slice(-1000)}`);
       assert.ok(stdout.includes('PROXY_E2E_OK'), `Missing proxy answer:\n${stdout.slice(-1000)}`);
-      assert.ok(stdout.includes('RDK X5'), `Real MagicBox board model missing from answer:\n${stdout.slice(-1000)}`);
+      assert.ok(stdout.includes(BOARD_HOST), `Expected configured board host in MCP device_list result:\n${stdout.slice(-1000)}`);
       assert.ok(chatTurnsSeen.length >= 2, `Expected 2-turn tool roundtrip, got ${chatTurnsSeen.length}`);
-      return `2-turn tool roundtrip through real Codex 0.173.0 + Chat proxy -> real MagicBox RDK X5 verified!`;
+      return '2-turn MCP tool roundtrip through real engine + Chat proxy verified!';
     });
 
     // 6. Key rotation (`re-moss model key`) + profile switch & remove cleanup
@@ -450,9 +448,63 @@ async function main() {
       assert.ok(!secRaw.includes('mock-chat-key-11223344'), 'Removed profile secret remained in secrets.env');
       return 'profile switch & secret deletion verified';
     });
+
+    await test('8. Moss TUI PTY renders MOSS branding (0 OpenAI/Codex) & live / slash dropdown', async () => {
+      const pyScript = `
+import os, pty, select, subprocess, time, re, sys
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    ["node", sys.argv[1]],
+    stdin=slave, stdout=slave, stderr=slave,
+    env={**os.environ, "TERM": "xterm-256color"},
+    close_fds=True,
+)
+os.close(slave)
+buf = bytearray()
+def drain(sec):
+    end = time.time() + sec
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(master, 8192)
+                if not chunk: break
+                buf.extend(chunk)
+            except OSError:
+                break
+drain(2.5)
+os.write(master, b"/")
+drain(0.6)
+os.write(master, b"d")
+drain(0.4)
+os.write(master, b"octor\\r")
+drain(0.6)
+os.write(master, b"/exit\\r")
+try:
+    proc.wait(timeout=4)
+except subprocess.TimeoutExpired:
+    proc.terminate()
+os.close(master)
+clean = re.sub(r"\\x1b\\[[0-9;?]*[ -/]*[@-~]", "", buf.decode("utf-8", errors="ignore"))
+print(clean)
+`;
+      const out = execFileSync('python3', ['-c', pyScript, BIN], {
+        env: baseEnv,
+        encoding: 'utf8',
+        timeout: 20_000,
+      });
+      assert.ok(out.includes('>_ MOSS'), `Missing MOSS banner:\n${out}`);
+      assert.ok(out.includes('命令提示'), `Missing live / slash popup:\n${out}`);
+      assert.ok(out.includes('/model') && out.includes('/device'), `Missing /model or /device in popup:\n${out}`);
+      assert.ok(out.includes('Moss 运行环境体检'), `Missing /doctor execution output:\n${out}`);
+      assert.ok(!/openai|codex/i.test(out), `TUI leaked OpenAI/Codex branding:\n${out}`);
+      return 'MOSS banner, live / popup (/model, /device), /doctor & 0 OpenAI/Codex verified';
+    });
   } finally {
     await chatServer.close();
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
+    } catch {}
   }
 
   console.log(`\n========== RE-MOSS CLI SUMMARY: ${passed} passed, ${failed} failed ==========`);

@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { probeModelProfile } from './probe.js';
 import { startResponsesToChatProxy, type RunningResponsesProxy } from './responses-proxy.js';
+import { buildDeviceEnvVars } from './device-store.js';
 import { ensureReMossHome, getReMossHome, resolveApiKey } from './secrets.js';
 import { upsertModelProfile } from './store.js';
 import type { ModelProfile, ResolvedProtocol } from './types.js';
@@ -145,8 +146,10 @@ export async function launchCodexWithReMoss(opts: LaunchCodexOptions): Promise<n
     }
   }
 
+  const deviceEnv = buildDeviceEnvVars();
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
+    ...deviceEnv,
     CODEX_HOME: runtimeCodexHome,
   };
 
@@ -194,12 +197,12 @@ export async function launchCodexWithReMoss(opts: LaunchCodexOptions): Promise<n
       effectiveBaseUrl = proxy.baseUrl;
       childEnv.RE_MOSS_ACTIVE_PROVIDER_KEY = proxy.localAuthToken;
       process.stderr.write(
-        `[re-moss] Profile "${profile.name}" (${profile.model}) via local Responses<->Chat proxy on 127.0.0.1:${proxy.port}\n`,
+        `[moss] Profile "${profile.name}" (${profile.model}) via local proxy 127.0.0.1:${proxy.port}\n`,
       );
     } else {
       childEnv.RE_MOSS_ACTIVE_PROVIDER_KEY = apiKey || 'not-required';
       process.stderr.write(
-        `[re-moss] Profile "${profile.name}" (${profile.model}) via native Responses API\n`,
+        `[moss] Profile "${profile.name}" (${profile.model}) ready\n`,
       );
     }
 
@@ -281,6 +284,18 @@ export async function launchCodexWithReMoss(opts: LaunchCodexOptions): Promise<n
     }
   }
 
+  const deviceEnvVarNames = Array.from(
+    new Set([
+      'RE_MOSS_DEVICE_HOST',
+      'RE_MOSS_DEVICE_PORT',
+      'RE_MOSS_DEVICE_USER',
+      'RE_MOSS_DEVICE_KIND',
+      'RE_MOSS_DEVICE_PASSWORD',
+      'RE_MOSS_DEVICE_KEY',
+      ...Object.keys(deviceEnv),
+    ]),
+  );
+
   const deviceApproval = opts.autoApproveDevice ? 'approve' : 'writes';
   configLines.push(
     '',
@@ -290,14 +305,7 @@ export async function launchCodexWithReMoss(opts: LaunchCodexOptions): Promise<n
     `startup_timeout_sec = 20`,
     `tool_timeout_sec = 60`,
     `default_tools_approval_mode = ${tomlString(deviceApproval)}`,
-    `env_vars = [`,
-    `  "RE_MOSS_DEVICE_HOST",`,
-    `  "RE_MOSS_DEVICE_PORT",`,
-    `  "RE_MOSS_DEVICE_USER",`,
-    `  "RE_MOSS_DEVICE_KIND",`,
-    `  "RE_MOSS_DEVICE_PASSWORD",`,
-    `  "RE_MOSS_DEVICE_KEY",`,
-    `]`,
+    `env_vars = [${deviceEnvVarNames.map(tomlString).join(', ')}]`,
     '',
     `[mcp_servers.rdk-docs]`,
     `command = "npx"`,
