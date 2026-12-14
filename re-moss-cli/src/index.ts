@@ -16,6 +16,7 @@ import {
   resolveApiKey,
   saveSecret,
 } from './secrets.js';
+import { formatPermissionMode, loadMossSettings } from './settings.js';
 import {
   getModelsStorePath,
   loadModelsStore,
@@ -37,10 +38,10 @@ import type {
 import { runModelKeyWizard, runModelWizard } from './wizard.js';
 
 function printHelp(): void {
-  console.log(`Moss (re-moss v0.2.0) — Standalone RDK Robotics CLI Agent
+  console.log(`Moss (re-moss v0.2.1) — Standalone RDK Robotics CLI Agent
 
 Usage:
-  re-moss [options]                       Launch interactive Moss TUI (type / for /model, /device, /key, /probe...)
+  re-moss [options]                       Launch interactive Moss TUI (type / for /model, /device, /permissions, /key...)
   re-moss exec [options] "<prompt>"       Run a non-interactive task
   re-moss model add [flags]               Interactive wizard (or non-interactive with --base-url & --model)
   re-moss model list                      List configured model profiles (keys always masked)
@@ -50,7 +51,7 @@ Usage:
   re-moss model test [name]               Live connectivity, protocol & tool-calling probe
   re-moss model remove <name>             Remove a model profile (and its stored secret)
   re-moss device list | scan              List saved RDK boards or scan local /24 LAN
-  re-moss doctor                          Verify Moss runtime, RDK MCP, protocol, skill, model & device
+  re-moss doctor                          Verify Moss runtime, RDK MCP, protocol, skill, model, device & permissions
 
 Launch Options:
   -p, --profile <name>                    Use a specific model profile for this run
@@ -58,7 +59,7 @@ Launch Options:
   --base-url <url>                        Override base URL for this run
   --protocol <auto|responses|chat_completions>
   --reasoning <low|medium|high>           Override reasoning effort
-  --auto-approve-device                   Approve rdk-device writes automatically (default: prompts on mutations)
+  --auto-approve-device                   Force Turbo auto-approve for rdk-device tools (default in v0.2.1+)
 `);
 }
 
@@ -391,6 +392,9 @@ function handleDoctor(): void {
     true,
     dev.device ? formatDeviceMask(dev.device) : 'none (configure interactively via /device inside Moss)',
   );
+
+  const settings = loadMossSettings();
+  check('Permission mode', true, formatPermissionMode(settings.permissionMode));
 
   if (!ok) process.exit(1);
 }

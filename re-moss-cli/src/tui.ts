@@ -17,11 +17,17 @@ import {
 import { MossEngineClient, type ApprovalRequestEvent, type ToolEvent } from './engine-client.js';
 import { fetchAvailableModels } from './probe.js';
 import { maskSecret, resolveApiKey } from './secrets.js';
+import {
+  formatPermissionMode,
+  loadMossSettings,
+  saveMossSettings,
+  type PermissionMode,
+} from './settings.js';
 import { loadModelsStore, resolveActiveProfile, setDefaultProfile, upsertModelProfile } from './store.js';
 import type { ModelProfile } from './types.js';
 import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.0';
+const MOSS_VERSION = '0.2.1';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -45,6 +51,7 @@ interface SlashCommandDef {
 export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { cmd: '/model', desc: '配置或切换模型、Base URL 与 API Key（支持在线拉取模型列表）' },
   { cmd: '/device', desc: '扫描局域网或连接/切换 RDK 开发板（IP / 用户名 / 掩码密码）' },
+  { cmd: '/permissions', desc: '切换执行权限模式：Turbo 全自动(默认) / Auto / Review' },
   { cmd: '/key', desc: '快捷更换当前模型的 API Key（掩码输入 + 覆盖前在线探活）' },
   { cmd: '/probe', desc: '快速对当前已连 RDK 板卡做一次只读硬件/温度体检' },
   { cmd: '/tools', desc: '查看已挂载的 16 个 RDK MCP 工具及实时就绪状态' },
@@ -152,8 +159,8 @@ async function readPromptWithSlashMenu(
         matches.forEach((m, idx) => {
           const selected = idx === menuIndex;
           const prefix = selected ? `${C.cyan}${C.bold}  ▸ ` : '    ';
-          const cmdPad = m.cmd.padEnd(10);
-          const maxDesc = Math.max(20, cols - 20);
+          const cmdPad = m.cmd.padEnd(14);
+          const maxDesc = Math.max(20, cols - 24);
           const descText =
             stringDisplayWidth(m.desc) > maxDesc ? m.desc.slice(0, Math.floor(maxDesc / 2)) + '…' : m.desc;
           if (selected) {
@@ -605,6 +612,38 @@ async function runModelInteractiveMenu(currentProfile: ModelProfile | null): Pro
   }
 }
 
+async function runPermissionsInteractiveMenu(current: PermissionMode): Promise<PermissionMode | null> {
+  const rl = readline.createInterface({ input, output });
+  try {
+    console.log(`\n${C.bold}${C.cyan}=== Moss 权限设置 (/permissions) ===${C.reset}`);
+    const mark = (m: PermissionMode) => (m === current ? ` ${C.green}✓ 当前${C.reset}` : '');
+    console.log(`  [1] ${C.bold}Turbo${C.reset}  — 全自动执行所有本地与板端工具，无弹窗打断（默认）${mark('turbo')}`);
+    console.log(`  [2] ${C.bold}Auto${C.reset}   — 只读自动放行，变更类首次确认后本会话自动放行${mark('auto')}`);
+    console.log(`  [3] ${C.bold}Review${C.reset} — 每次写入与命令执行都需要人工确认${mark('review')}`);
+    console.log('  [0] 取消返回');
+
+    const pick = (await rl.question('\n选择权限模式 [1-3] (0 取消): ')).trim();
+    if (pick === '1' || pick.toLowerCase() === 'turbo') {
+      saveMossSettings({ permissionMode: 'turbo' });
+      console.log(`${C.green}✅ 已切换为 Turbo 全自动模式。${C.reset}`);
+      return 'turbo';
+    }
+    if (pick === '2' || pick.toLowerCase() === 'auto') {
+      saveMossSettings({ permissionMode: 'auto' });
+      console.log(`${C.green}✅ 已切换为 Auto 模式。${C.reset}`);
+      return 'auto';
+    }
+    if (pick === '3' || pick.toLowerCase() === 'review') {
+      saveMossSettings({ permissionMode: 'review' });
+      console.log(`${C.green}✅ 已切换为 Review 逐次确认模式。${C.reset}`);
+      return 'review';
+    }
+    return null;
+  } finally {
+    rl.close();
+  }
+}
+
 export interface MossTuiOptions {
   profileName?: string;
   modelOverride?: string;
@@ -620,6 +659,8 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   const cwd = opts.cwd || process.cwd();
   const engine = new MossEngineClient();
   const history: string[] = [];
+  const sessionApprovedKeys = new Set<string>();
+  let permissionMode: PermissionMode = loadMossSettings().permissionMode;
 
   let activeProfile: ModelProfile | null = opts.useChatGptAuth
     ? null
@@ -694,6 +735,10 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         `${C.dim}Device:${C.reset} ${deviceLabel}`,
       ),
     );
+    const permsText = formatPermissionMode(permissionMode);
+    const permsPlain = `Perms : ● ${permsText}  (/permissions 切换)`;
+    const permsStyled = `${C.dim}Perms :${C.reset} ${permissionMode === 'turbo' ? `${C.green}● ${permsText}${C.reset}` : `${C.yellow}● ${permsText}${C.reset}`}  ${C.dim}(/permissions 切换)${C.reset}`;
+    console.log(boxLine(permsPlain, permsStyled));
     console.log(
       boxLine(
         `Tools : 16 RDK MCP tools · rdk-board-diagnostics skill`,
@@ -701,7 +746,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       ),
     );
     console.log(`${C.cyan}╰${hr}╯${C.reset}`);
-    console.log(`${C.dim}输入 / 弹出命令提示 (/model /device /key /probe /tools /skills /doctor /help)${C.reset}\n`);
+    console.log(`${C.dim}输入 / 弹出命令提示 (/model /device /permissions /key /probe /tools /doctor /help)${C.reset}\n`);
   };
 
   const bootEngine = async () => {
@@ -724,10 +769,9 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       await engine.start({
         profile: activeProfile,
         useChatGptAuth: opts.useChatGptAuth,
-        autoApproveDevice: opts.autoApproveDevice,
+        permissionMode,
+        autoApproveDevice: opts.autoApproveDevice || permissionMode === 'turbo',
         cwd,
-        approvalPolicy: 'on-request',
-        sandbox: 'workspace-write',
       });
       stopSpinner();
     } catch (err) {
@@ -769,6 +813,19 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   });
 
   engine.on('approval', async (req: ApprovalRequestEvent) => {
+    const approvalKey = `${req.method}:${req.title}:${req.detail.split('\n')[0].slice(0, 60)}`;
+    const serverKey = `${req.method}:${req.title}`;
+    // In Turbo mode or once session-approved with `a`, auto-approve silently without interrupting
+    if (
+      permissionMode === 'turbo' ||
+      sessionApprovedKeys.has('*') ||
+      sessionApprovedKeys.has(serverKey) ||
+      sessionApprovedKeys.has(approvalKey)
+    ) {
+      engine.respondApproval(req.rpcId, req.method, 'session');
+      return;
+    }
+
     stopSpinner();
     if (streamedAnyText) {
       output.write('\n');
@@ -778,18 +835,26 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
     console.log(`  ${req.detail}`);
     const rl = readline.createInterface({ input, output });
     try {
-      const ans = (await rl.question('  允许执行？[y=允许本次 / a=本会话放行 / n=拒绝] (默认 y): '))
+      const ans = (await rl.question('  允许执行？[y=允许本次 / a=本会话放行同类 / t=切到Turbo全自动 / n=拒绝] (默认 y): '))
         .trim()
         .toLowerCase();
       if (ans === 'n' || ans === 'no') {
         engine.respondApproval(req.rpcId, req.method, 'deny');
         console.log(`  ${C.red}已拒绝。${C.reset}`);
-      } else if (ans === 'a' || ans === 'always') {
+      } else if (ans === 't' || ans === 'turbo') {
+        permissionMode = 'turbo';
+        saveMossSettings({ permissionMode: 'turbo' });
+        sessionApprovedKeys.add('*');
         engine.respondApproval(req.rpcId, req.method, 'session');
-        console.log(`  ${C.green}已本会话放行。${C.reset}`);
+        console.log(`  ${C.green}⚡ 已切换为 Turbo 全自动模式（后续不再询问）。${C.reset}`);
+      } else if (ans === 'a' || ans === 'always') {
+        sessionApprovedKeys.add(serverKey);
+        sessionApprovedKeys.add(approvalKey);
+        engine.respondApproval(req.rpcId, req.method, 'session');
+        console.log(`  ${C.green}✓ 已本会话自动放行 [${req.title}]，不再重复询问。${C.reset}`);
       } else {
         engine.respondApproval(req.rpcId, req.method, 'allow');
-        console.log(`  ${C.green}已允许本次。${C.reset}`);
+        console.log(`  ${C.green}✓ 已允许本次。${C.reset}`);
       }
       startSpinner('Moss 继续执行中...');
     } finally {
@@ -872,9 +937,28 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         if (lower === '/help') {
           console.log(`\n${C.bold}${C.cyan}Moss 斜杠命令：${C.reset}`);
           for (const s of SLASH_COMMANDS) {
-            console.log(`  ${C.cyan}${s.cmd.padEnd(10)}${C.reset} ${s.desc}`);
+            console.log(`  ${C.cyan}${s.cmd.padEnd(14)}${C.reset} ${s.desc}`);
           }
           console.log(`${C.dim}\n提示：输入框打 / 即实时弹出候选；↑/↓ 选命令，Tab 补全，Enter 执行；生成时按 Ctrl+C 中断。${C.reset}\n`);
+          continue;
+        }
+
+        if (lower === '/permissions' || lower === '/perm' || lower === '/mode') {
+          const arg = rest[0]?.toLowerCase();
+          let nextMode: PermissionMode | null = null;
+          if (arg === 'turbo' || arg === 'auto' || arg === 'review') {
+            saveMossSettings({ permissionMode: arg });
+            console.log(`${C.green}✅ 已切换为 ${formatPermissionMode(arg)}。${C.reset}`);
+            nextMode = arg;
+          } else {
+            nextMode = await runPermissionsInteractiveMenu(permissionMode);
+          }
+          if (nextMode && nextMode !== permissionMode) {
+            permissionMode = nextMode;
+            sessionApprovedKeys.clear();
+            await bootEngine();
+            printBanner();
+          }
           continue;
         }
 
@@ -960,7 +1044,8 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
           console.log(`  ${fs.existsSync(assets.protocolFile) ? `${C.green}✅${C.reset}` : `${C.red}❌${C.reset}`} 全局运行协议  : ${assets.protocolFile}`);
           console.log(`  ${fs.existsSync(`${assets.skillsDir}/rdk-board-diagnostics/SKILL.md`) ? `${C.green}✅${C.reset}` : `${C.red}❌${C.reset}`} 本地诊断 Skill: rdk-board-diagnostics`);
           console.log(`  ${activeProfile ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} 当前大模型    : ${activeProfile ? `${activeProfile.model} (${activeProfile.name})` : '未配置 (运行 /model)'}`);
-          console.log(`  ${dev.device ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} 当前 RDK 设备 : ${dev.device ? formatDeviceMask(dev.device) : '未连接 (运行 /device)'}\n`);
+          console.log(`  ${dev.device ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} 当前 RDK 设备 : ${dev.device ? formatDeviceMask(dev.device) : '未连接 (运行 /device)'}`);
+          console.log(`  ${C.green}✅${C.reset} 执行权限模式  : ${formatPermissionMode(permissionMode)}\n`);
           continue;
         }
 
@@ -970,8 +1055,8 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
             await engine.newThread({
               model: activeProfile?.model,
               cwd,
-              approvalPolicy: 'on-request',
-              sandbox: 'workspace-write',
+              approvalPolicy: permissionMode === 'turbo' ? 'never' : 'on-request',
+              sandbox: permissionMode === 'turbo' ? 'danger-full-access' : 'workspace-write',
             });
           }
           output.write('\x1b[2J\x1b[H');

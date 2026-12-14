@@ -8,6 +8,7 @@ import { probeModelProfile } from './probe.js';
 import { startResponsesToChatProxy, type RunningResponsesProxy } from './responses-proxy.js';
 import { buildDeviceEnvVars } from './device-store.js';
 import { ensureReMossHome, getReMossHome, resolveApiKey } from './secrets.js';
+import { loadMossSettings } from './settings.js';
 import { upsertModelProfile } from './store.js';
 import type { ModelProfile, ResolvedProtocol } from './types.js';
 
@@ -296,7 +297,13 @@ export async function launchCodexWithReMoss(opts: LaunchCodexOptions): Promise<n
     ]),
   );
 
-  const deviceApproval = opts.autoApproveDevice ? 'approve' : 'writes';
+  const permMode = loadMossSettings().permissionMode;
+  const deviceApproval =
+    opts.autoApproveDevice || permMode === 'turbo'
+      ? 'approve'
+      : permMode === 'auto'
+        ? 'writes'
+        : 'prompt';
   configLines.push(
     '',
     `[mcp_servers.rdk-device]`,

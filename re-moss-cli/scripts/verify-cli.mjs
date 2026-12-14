@@ -95,8 +95,9 @@ async function main() {
     assert.ok(out.includes('Moss engine runtime'), out);
     assert.ok(out.includes('rdk-device-mcp dist'), out);
     assert.ok(out.includes('rdk-board-diagnostics skill'), out);
+    assert.ok(out.includes('Permission mode') && out.includes('Turbo'), out);
     assert.ok(!/openai|codex/i.test(out), `Doctor leaked OpenAI/Codex branding:\n${out}`);
-    return 'all assets verified, 0 OpenAI/Codex branding';
+    return 'all assets verified, default Turbo mode, 0 OpenAI/Codex branding';
   });
 
   // 2. Native Responses API server + secret isolation
@@ -494,11 +495,15 @@ print(clean)
         timeout: 20_000,
       });
       assert.ok(out.includes('>_ MOSS'), `Missing MOSS banner:\n${out}`);
+      assert.ok(out.includes('Turbo (全自动无打断)'), `Missing default Turbo permission in banner:\n${out}`);
       assert.ok(out.includes('命令提示'), `Missing live / slash popup:\n${out}`);
-      assert.ok(out.includes('/model') && out.includes('/device'), `Missing /model or /device in popup:\n${out}`);
+      assert.ok(
+        out.includes('/model') && out.includes('/device') && out.includes('/permissions'),
+        `Missing /model, /device, or /permissions in popup:\n${out}`,
+      );
       assert.ok(out.includes('Moss 运行环境体检'), `Missing /doctor execution output:\n${out}`);
       assert.ok(!/openai|codex/i.test(out), `TUI leaked OpenAI/Codex branding:\n${out}`);
-      return 'MOSS banner, live / popup (/model, /device), /doctor & 0 OpenAI/Codex verified';
+      return 'MOSS banner, default Turbo mode, live / popup (/model, /device, /permissions), /doctor & 0 OpenAI/Codex verified';
     });
   } finally {
     await chatServer.close();

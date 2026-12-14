@@ -8,6 +8,7 @@ import { buildDeviceEnvVars } from './device-store.js';
 import { probeModelProfile } from './probe.js';
 import { startResponsesToChatProxy, type RunningResponsesProxy } from './responses-proxy.js';
 import { ensureReMossHome, getReMossHome, resolveApiKey } from './secrets.js';
+import type { PermissionMode } from './settings.js';
 import { upsertModelProfile } from './store.js';
 import type { ModelProfile, ResolvedProtocol } from './types.js';
 
@@ -31,6 +32,7 @@ export interface ToolEvent {
 export interface EngineStartOptions {
   profile: ModelProfile | null;
   useChatGptAuth?: boolean;
+  permissionMode?: PermissionMode;
   autoApproveDevice?: boolean;
   cwd: string;
   approvalPolicy?: 'on-request' | 'never';
@@ -268,7 +270,19 @@ export class MossEngineClient extends EventEmitter {
       ]),
     );
 
-    const deviceApproval = opts.autoApproveDevice ? 'approve' : 'writes';
+    const permMode: PermissionMode =
+      opts.permissionMode ?? (opts.autoApproveDevice ? 'turbo' : 'turbo');
+    const deviceApproval =
+      permMode === 'turbo' || opts.autoApproveDevice
+        ? 'approve'
+        : permMode === 'auto'
+          ? 'writes'
+          : 'prompt';
+    const effectiveApprovalPolicy =
+      opts.approvalPolicy ?? (permMode === 'turbo' ? 'never' : 'on-request');
+    const effectiveSandbox =
+      opts.sandbox ?? (permMode === 'turbo' ? 'danger-full-access' : 'workspace-write');
+
     configLines.push(
       '',
       `[mcp_servers.rdk-device]`,
@@ -330,8 +344,8 @@ export class MossEngineClient extends EventEmitter {
     await this.newThread({
       model: opts.profile?.model,
       cwd: opts.cwd,
-      approvalPolicy: opts.approvalPolicy ?? 'on-request',
-      sandbox: opts.sandbox ?? 'workspace-write',
+      approvalPolicy: effectiveApprovalPolicy,
+      sandbox: effectiveSandbox,
     });
   }
 
