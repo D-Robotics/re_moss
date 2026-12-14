@@ -15,6 +15,14 @@ Ships self-contained with:
 
 Requires **Node.js >= 22**.
 
+Install directly from GitHub Releases (no repo clone required):
+
+```bash
+npm install -g https://github.com/D-Robotics/re_moss/releases/download/v0.1.0/re-moss-0.1.0.tgz
+```
+
+Or from npm (if published):
+
 ```bash
 npm install -g re-moss
 ```
