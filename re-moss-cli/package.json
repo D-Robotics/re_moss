@@ -1,0 +1,20 @@
+{
+  "name": "@re-moss/cli",
+  "version": "0.1.0",
+  "description": "Standalone RDK robotics CLI launcher for Codex (model wizard, multi-profile config, Responses<->Chat proxy, auto-wired RDK MCP & skills)",
+  "type": "module",
+  "bin": {
+    "re-moss": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/index.js",
+    "test": "node scripts/verify-cli.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

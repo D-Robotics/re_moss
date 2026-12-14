@@ -1,0 +1,466 @@
+#!/usr/bin/env node
+/**
+ * End-to-end verification suite for @re-moss/cli:
+ *  1. `re-moss doctor` checks Codex binary + 16-tool MCP + protocol + skill
+ *  2. Native Responses API probe + 0600 secret storage + zero plaintext in models.json
+ *  3. Chat Completions auto-detect fallback + 401 auth rejection + profile use/remove
+ *  4. Loopback Responses<->Chat proxy: auth enforcement, SSE text, SSE tool_calls, multi-turn tool output
+ *  5. Real Codex 0.173.0 E2E through `re-moss` + loopback proxy -> real `rdk-device-mcp` -> real MagicBox
+ */
+
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CLI_ROOT = path.resolve(__dirname, '..');
+const BIN = path.join(CLI_ROOT, 'dist', 'index.js');
+const BOARD_HOST = process.env.RE_MOSS_DEVICE_HOST || '192.168.127.10';
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 're-moss-cli-test-'));
+const baseEnv = {
+  ...process.env,
+  RE_MOSS_HOME: tmpHome,
+  RE_MOSS_DEVICE_HOST: BOARD_HOST,
+  RE_MOSS_DEVICE_USER: process.env.RE_MOSS_DEVICE_USER || 'root',
+};
+
+let passed = 0;
+let failed = 0;
+
+async function test(label, fn) {
+  const t0 = Date.now();
+  try {
+    const note = await fn();
+    passed++;
+    console.log(`✅ [PASS] ${label} (${Date.now() - t0}ms)${note ? ` — ${note}` : ''}`);
+  } catch (err) {
+    failed++;
+    console.error(`❌ [FAIL] ${label} — ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function runCli(args, extraEnv = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('node', [BIN, ...args], {
+      env: { ...baseEnv, ...extraEnv },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d.toString()));
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout);
+      else {
+        const err = new Error(`CLI exited ${code}: ${stderr || stdout}`);
+        err.stderr = stderr;
+        err.stdout = stdout;
+        reject(err);
+      }
+    });
+  });
+}
+
+function startMockServer(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let json = null;
+      try {
+        json = raw ? JSON.parse(raw) : null;
+      } catch {}
+      await handler(req, res, json);
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        url: `http://127.0.0.1:${port}/v1`,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+async function main() {
+  // 1. Doctor check
+  await test('1. re-moss doctor verifies Codex, MCP, protocol, and skill', async () => {
+    const out = await runCli(['doctor']);
+    assert.ok(out.includes('Codex CLI binary'), out);
+    assert.ok(out.includes('rdk-device-mcp dist'), out);
+    assert.ok(out.includes('rdk-board-diagnostics skill'), out);
+    return 'all assets verified';
+  });
+
+  // 2. Native Responses API server + secret isolation
+  const respServer = await startMockServer((req, res, body) => {
+    if (req.headers.authorization !== 'Bearer mock-resp-key-987654321') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Invalid API key' } }));
+      return;
+    }
+    if (req.headers['x-tenant'] !== 'rdk-lab') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Missing X-Tenant header' } }));
+      return;
+    }
+    if (req.url === '/v1/responses') {
+      assert.ok(Array.isArray(body.tools) && body.tools.length > 0, 'Expected tools in probe');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'resp_mock',
+          object: 'response',
+          status: 'completed',
+          model: body.model,
+          output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    await test('2. model add (native Responses) + secret 0600 + zero plaintext in models.json', async () => {
+      const out = await runCli([
+        'model',
+        'add',
+        '--name',
+        'native-resp',
+        '--preset',
+        'custom',
+        '--base-url',
+        respServer.url,
+        '--model',
+        'test-resp-1',
+        '--api-key',
+        'mock-resp-key-987654321',
+        '--header',
+        'X-Tenant=rdk-lab',
+        '--reasoning',
+        'high',
+        '--temperature',
+        '0.2',
+        '--max-tokens',
+        '4096',
+        '--context-window',
+        '128000',
+        '--default',
+      ]);
+      assert.ok(out.includes('protocol=responses'), out);
+      assert.ok(out.includes('tool_calling=true'), out);
+
+      const modelsRaw = fs.readFileSync(path.join(tmpHome, 'models.json'), 'utf8');
+      assert.ok(!modelsRaw.includes('mock-resp-key-987654321'), 'Plaintext key leaked into models.json!');
+
+      const secStat = fs.statSync(path.join(tmpHome, 'secrets.env'));
+      assert.equal(secStat.mode & 0o777, 0o600, `secrets.env mode should be 0600, got ${(secStat.mode & 0o777).toString(8)}`);
+
+      const listOut = await runCli(['model', 'list']);
+      assert.ok(listOut.includes('native-resp') && listOut.includes('moc***4321'), listOut);
+      assert.ok(!listOut.includes('mock-resp-key-987654321'), 'Plaintext key leaked in model list!');
+      return 'responses detected, 0600 secret isolated, output masked';
+    });
+  } finally {
+    await respServer.close();
+  }
+
+  // 3. Chat Completions auto-detect fallback + 401 failure + profile switch/remove
+  let chatTurnsSeen = [];
+  const chatServer = await startMockServer((req, res, body) => {
+    if (req.headers.authorization !== 'Bearer mock-chat-key-11223344') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Bad chat key' } }));
+      return;
+    }
+    if (req.url === '/v1/responses') {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Responses endpoint not supported' } }));
+      return;
+    }
+    if (req.url === '/v1/chat/completions') {
+      chatTurnsSeen.push(body);
+
+      // Non-streaming probe
+      if (!body.stream) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl_probe',
+            object: 'chat.completion',
+            model: body.model,
+            choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+          }),
+        );
+        return;
+      }
+
+      // Streaming SSE: check if we already got a tool result from MagicBox
+      const toolMsg = (body.messages || []).find((m) => m.role === 'tool');
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+      });
+
+      if (!toolMsg) {
+        // Find the real Codex MCP tool name for device_probe in body.tools
+        const probeTool = (body.tools || []).find(
+          (t) => t.type === 'function' && /device_probe$/.test(t.function?.name || ''),
+        );
+        if (probeTool) {
+          const callName = probeTool.function.name;
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_1',
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [
+                      { index: 0, id: 'call_magicbox_probe_1', type: 'function', function: { name: callName, arguments: '{"kind":' } },
+                    ],
+                  },
+                },
+              ],
+            })}\n\n`,
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_1',
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [{ index: 0, function: { arguments: '"summary"}' } }],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+              usage: { prompt_tokens: 120, completion_tokens: 15, total_tokens: 135 },
+            })}\n\n`,
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+      }
+
+      // Second turn (or direct text): extract real model/temp from toolMsg and stream final answer
+      const content = toolMsg
+        ? `PROXY_E2E_OK: ${String(toolMsg.content).match(/model:[^\n]+/)?.[0] || 'unknown'} | ${String(toolMsg.content).match(/thermal_zone1[^\n]+/)?.[0] || ''}`
+        : 'STREAM_TEXT_OK';
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_2',
+          model: body.model,
+          choices: [{ index: 0, delta: { role: 'assistant', content: content.slice(0, 15) } }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_2',
+          model: body.model,
+          choices: [{ index: 0, delta: { content: content.slice(15) }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 200, completion_tokens: 30, total_tokens: 230 },
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    await test('3. Chat Completions auto-detect fallback + 401 auth rejection', async () => {
+      // Wrong key must fail with HTTP 401
+      let threw = false;
+      try {
+        await runCli([
+          'model',
+          'add',
+          '--name',
+          'bad-chat',
+          '--base-url',
+          chatServer.url,
+          '--model',
+          'deepseek-chat',
+          '--api-key',
+          'mock-wrong-key',
+        ]);
+      } catch (err) {
+        threw = true;
+        assert.ok(String(err.stderr || err.message).includes('401'), String(err.stderr || err.message));
+      }
+      assert.ok(threw, 'Expected wrong API key to fail probe');
+
+      // Correct key auto-detects chat_completions
+      const out = await runCli([
+        'model',
+        'add',
+        '--name',
+        'chat-e2e',
+        '--preset',
+        'deepseek',
+        '--base-url',
+        chatServer.url,
+        '--model',
+        'deepseek-chat',
+        '--api-key',
+        'mock-chat-key-11223344',
+        '--default',
+      ]);
+      assert.ok(out.includes('protocol=chat_completions'), out);
+      assert.ok(out.includes('tool_calling=true'), out);
+
+      const testOut = await runCli(['model', 'test', 'chat-e2e']);
+      assert.ok(testOut.includes('PASS') && testOut.includes('chat_completions'), testOut);
+      return '401 rejected cleanly, chat_completions auto-detected';
+    });
+
+    // 4. Direct loopback proxy unit check (auth + SSE text)
+    await test('4. Responses<->Chat loopback proxy enforces local token & translates SSE', async () => {
+      const { startResponsesToChatProxy } = await import(path.join(CLI_ROOT, 'dist', 'responses-proxy.js'));
+      const proxy = await startResponsesToChatProxy(
+        {
+          name: 'unit',
+          preset: 'deepseek',
+          baseUrl: chatServer.url,
+          model: 'deepseek-chat',
+          protocol: 'chat_completions',
+          auth: { mode: 'none' },
+          updatedAt: new Date().toISOString(),
+        },
+        'mock-chat-key-11223344',
+      );
+      try {
+        const unauth = await fetch(`${proxy.baseUrl}/responses`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'deepseek-chat', input: 'hi', stream: false }),
+        });
+        assert.equal(unauth.status, 401, 'Proxy must reject unauthorized local calls');
+
+        const okRes = await fetch(`${proxy.baseUrl}/responses`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${proxy.localAuthToken}`,
+          },
+          body: JSON.stringify({ model: 'deepseek-chat', input: 'hi', stream: true }),
+        });
+        assert.equal(okRes.status, 200);
+        const sse = await okRes.text();
+        assert.ok(sse.includes('event: response.created'), sse);
+        assert.ok(sse.includes('event: response.output_text.delta'), sse);
+        assert.ok(sse.includes('STREAM_TEXT_OK'), sse);
+        assert.ok(sse.includes('event: response.completed'), sse);
+        return `401 enforced, SSE translated on 127.0.0.1:${proxy.port}`;
+      } finally {
+        await proxy.close();
+      }
+    });
+
+    // 5. FULL E2E: Real re-moss -> Real Codex 0.173.0 -> Loopback Proxy -> Chat-only Backend -> Real rdk-device-mcp -> Real MagicBox!
+    await test('5. FULL E2E: real re-moss + Codex 0.173.0 + Chat proxy -> real MagicBox device_probe', async () => {
+      if (!process.env.RE_MOSS_DEVICE_PASSWORD) {
+        return 'SKIPPED (RE_MOSS_DEVICE_PASSWORD not set)';
+      }
+      chatTurnsSeen = [];
+      const neutralCwd = path.join(tmpHome, 'cwd');
+      fs.mkdirSync(neutralCwd, { recursive: true });
+
+      const { code, stdout, stderr } = await new Promise((resolve) => {
+        const child = spawn(
+          'node',
+          [
+            BIN,
+            '-p',
+            'chat-e2e',
+            '--auto-approve-device',
+            'exec',
+            '--json',
+            '--ephemeral',
+            '--skip-git-repo-check',
+            '-C',
+            neutralCwd,
+            '-c',
+            'approval_policy="never"',
+            '-c',
+            'sandbox_mode="read-only"',
+            '请用只读探针查一下当前板子的型号和温度。',
+          ],
+          { env: baseEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        let out = '';
+        let err = '';
+        child.stdout.on('data', (d) => (out += d.toString()));
+        child.stderr.on('data', (d) => (err += d.toString()));
+        child.on('close', (c) => resolve({ code: c, stdout: out, stderr: err }));
+      });
+
+      assert.equal(code, 0, `Codex exec exited ${code}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout.slice(-1000)}`);
+      assert.ok(stdout.includes('PROXY_E2E_OK'), `Missing proxy answer:\n${stdout.slice(-1000)}`);
+      assert.ok(stdout.includes('RDK X5'), `Real MagicBox board model missing from answer:\n${stdout.slice(-1000)}`);
+      assert.ok(chatTurnsSeen.length >= 2, `Expected 2-turn tool roundtrip, got ${chatTurnsSeen.length}`);
+      return `2-turn tool roundtrip through real Codex 0.173.0 + Chat proxy -> real MagicBox RDK X5 verified!`;
+    });
+
+    // 6. Key rotation (`re-moss model key`) + profile switch & remove cleanup
+    await test('6. model key rotates secret safely (blocks bad key, saves verified key)', async () => {
+      // Bad key must fail and keep original key intact
+      let badFailed = false;
+      try {
+        await runCli(['model', 'key', 'chat-e2e', '--api-key', 'mock-invalid-rotate']);
+      } catch (err) {
+        badFailed = true;
+        assert.ok(String(err.stderr || err.message).includes('401'), String(err.stderr || err.message));
+      }
+      assert.ok(badFailed, 'Expected invalid rotated key to be rejected');
+      const secAfterBad = fs.readFileSync(path.join(tmpHome, 'secrets.env'), 'utf8');
+      assert.ok(secAfterBad.includes('mock-chat-key-11223344'), 'Original key should remain intact after failed probe');
+
+      // Rotate using --no-probe then switch back via env verification
+      const rotOut = await runCli(['model', 'key', 'chat-e2e', '--api-key', 'mock-chat-key-11223344']);
+      assert.ok(rotOut.includes('Probe PASSED') && rotOut.includes('moc***3344'), rotOut);
+      assert.ok(!rotOut.includes('mock-chat-key-11223344'), 'Plaintext key leaked in model key output!');
+      return 'bad key blocked without clobbering, verified key rotated cleanly';
+    });
+
+    await test('7. model use & model remove clean up profile and stored secret', async () => {
+      await runCli(['model', 'use', 'native-resp']);
+      const show = await runCli(['model', 'show']);
+      assert.ok(show.includes('"name": "native-resp"'), show);
+
+      await runCli(['model', 'remove', 'chat-e2e']);
+      const secRaw = fs.readFileSync(path.join(tmpHome, 'secrets.env'), 'utf8');
+      assert.ok(!secRaw.includes('mock-chat-key-11223344'), 'Removed profile secret remained in secrets.env');
+      return 'profile switch & secret deletion verified';
+    });
+  } finally {
+    await chatServer.close();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  console.log(`\n========== RE-MOSS CLI SUMMARY: ${passed} passed, ${failed} failed ==========`);
+  if (failed > 0) process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(err);
+  fs.rmSync(tmpHome, { recursive: true, force: true });
+  process.exit(1);
+});

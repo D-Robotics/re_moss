@@ -1,0 +1,36 @@
+# Codex / re_moss MCP configuration for RDK development (16 zero-login tools total)
+#
+# Copy the sections below into `~/.codex/config.toml` (or pass via `-c`).
+# Export your board password in your shell before starting Codex:
+#   export RE_MOSS_DEVICE_PASSWORD="<your-board-password>"
+#   export RE_MOSS_DEVICE_HOST="192.168.127.10"   # optional zero-config default board
+
+[mcp_servers.rdk-device]
+command = "node"
+args = ["/absolute/path/to/re_moss/rdk-device-mcp/dist/index.js"]
+# Approval mode: "writes" prompts on mutating tools, or "approve" for trusted dev boards
+default_tools_approval_mode = "writes"
+# Pass through board env vars without embedding any plaintext secrets in config.toml:
+env_vars = [
+  "RE_MOSS_DEVICE_HOST",
+  "RE_MOSS_DEVICE_PORT",
+  "RE_MOSS_DEVICE_USER",
+  "RE_MOSS_DEVICE_KIND",
+  "RE_MOSS_DEVICE_PASSWORD",
+  "RE_MOSS_DEVICE_KEY",
+]
+
+[mcp_servers.rdk-docs]
+command = "npx"
+args = ["--yes", "--ignore-scripts", "--package=rdk-docs-mcp@0.3.0", "--", "rdk-docs-mcp"]
+default_tools_approval_mode = "approve"
+# Pinned to 0.3.0 so only the 6 pure read-only docs/skills tools are exposed
+# (avoids community login/publish tools added in later versions).
+enabled_tools = [
+  "list_manuals",
+  "list_toc",
+  "search_docs",
+  "get_page",
+  "search_skills",
+  "get_skill",
+]
