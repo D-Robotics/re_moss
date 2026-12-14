@@ -203,8 +203,46 @@ export async function launchCodexWithReMoss(opts: LaunchCodexOptions): Promise<n
       );
     }
 
+    const catalogPath = path.join(runtimeCodexHome, 'model_catalog.json');
+    const catalogEntry = {
+      slug: profile.model,
+      display_name: profile.model,
+      description: `re-moss custom profile "${profile.name}" (${profile.baseUrl})`,
+      default_reasoning_level: profile.reasoningEffort ?? 'medium',
+      supported_reasoning_levels: [
+        { effort: 'low', description: 'Faster responses' },
+        { effort: 'medium', description: 'Balanced speed and reasoning' },
+        { effort: 'high', description: 'Deeper reasoning' },
+      ],
+      shell_type: 'unified_exec',
+      visibility: 'list',
+      supported_in_api: true,
+      priority: 0,
+      availability_nux: null,
+      upgrade: null,
+      supports_reasoning_summary_parameter: false,
+      default_reasoning_summary: 'none',
+      support_verbosity: false,
+      default_verbosity: null,
+      apply_patch_tool_type: 'freeform',
+      truncation_policy: { mode: 'tokens', limit: 10000 },
+      context_window: Math.floor(profile.contextWindow ?? 128000),
+      effective_context_window_percent: 95,
+      experimental_supported_tools: [],
+      input_modalities: ['text'],
+      supports_parallel_tool_calls: true,
+      base_instructions:
+        'You are a concise, precise robotics and software engineering assistant. Use available tools to verify facts on the board and local workspace before reporting outcomes.',
+    };
+    fs.writeFileSync(
+      catalogPath,
+      JSON.stringify({ models: [catalogEntry] }, null, 2) + '\n',
+      { encoding: 'utf8', mode: 0o600 },
+    );
+
     configLines.push(`model_provider = "remoss_custom"`);
     configLines.push(`model = ${tomlString(profile.model)}`);
+    configLines.push(`model_catalog_json = ${tomlString(catalogPath)}`);
     if (profile.reasoningEffort) {
       configLines.push(`model_reasoning_effort = ${tomlString(profile.reasoningEffort)}`);
     }
@@ -295,9 +333,36 @@ export async function launchCodexWithReMoss(opts: LaunchCodexOptions): Promise<n
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
 
+  const finalCodexArgs = [...opts.codexArgs];
+  const nonModelSubcommands = new Set([
+    'mcp',
+    'login',
+    'logout',
+    'plugin',
+    'doctor',
+    'completion',
+    'update',
+    'features',
+    'help',
+    '--help',
+    '-h',
+    '--version',
+    '-V',
+  ]);
+  const firstArg = finalCodexArgs[0];
+  const hasExplicitModelFlag = finalCodexArgs.includes('-m') || finalCodexArgs.includes('--model');
+  if (
+    !opts.useChatGptAuth &&
+    opts.profile &&
+    !hasExplicitModelFlag &&
+    (!firstArg || !nonModelSubcommands.has(firstArg))
+  ) {
+    finalCodexArgs.unshift('-m', opts.profile.model);
+  }
+
   try {
     const exitCode = await new Promise<number>((resolve, reject) => {
-      const child = spawn(codexBin.command, [...codexBin.prefixArgs, ...opts.codexArgs], {
+      const child = spawn(codexBin.command, [...codexBin.prefixArgs, ...finalCodexArgs], {
         cwd: opts.cwd || process.cwd(),
         env: childEnv,
         stdio: 'inherit',
