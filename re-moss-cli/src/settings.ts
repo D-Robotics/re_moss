@@ -3,9 +3,11 @@ import path from 'node:path';
 import { ensureReMossHome, getReMossHome } from './secrets.js';
 
 export type PermissionMode = 'turbo' | 'auto' | 'review';
+export type ToolDisplayMode = 'compact' | 'verbose';
 
 export interface MossSettings {
   permissionMode: PermissionMode;
+  toolDisplay?: ToolDisplayMode;
 }
 
 export function getSettingsPath(): string {
@@ -15,23 +17,33 @@ export function getSettingsPath(): string {
 export function loadMossSettings(): MossSettings {
   const filePath = getSettingsPath();
   if (!fs.existsSync(filePath)) {
-    return { permissionMode: 'turbo' };
+    return { permissionMode: 'turbo', toolDisplay: 'compact' };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<MossSettings>;
-    const mode = parsed.permissionMode;
-    if (mode === 'turbo' || mode === 'auto' || mode === 'review') {
-      return { permissionMode: mode };
-    }
+    const mode =
+      parsed.permissionMode === 'turbo' ||
+      parsed.permissionMode === 'auto' ||
+      parsed.permissionMode === 'review'
+        ? parsed.permissionMode
+        : 'turbo';
+    const toolDisplay: ToolDisplayMode =
+      parsed.toolDisplay === 'verbose' ? 'verbose' : 'compact';
+    return { permissionMode: mode, toolDisplay };
   } catch {
     // Ignore malformed file and fall back to default
   }
-  return { permissionMode: 'turbo' };
+  return { permissionMode: 'turbo', toolDisplay: 'compact' };
 }
 
-export function saveMossSettings(settings: MossSettings): void {
+export function saveMossSettings(partial: Partial<MossSettings>): void {
   ensureReMossHome();
-  fs.writeFileSync(getSettingsPath(), JSON.stringify(settings, null, 2) + '\n', {
+  const current = loadMossSettings();
+  const merged: MossSettings = {
+    permissionMode: partial.permissionMode ?? current.permissionMode,
+    toolDisplay: partial.toolDisplay ?? current.toolDisplay ?? 'compact',
+  };
+  fs.writeFileSync(getSettingsPath(), JSON.stringify(merged, null, 2) + '\n', {
     encoding: 'utf8',
     mode: 0o600,
   });

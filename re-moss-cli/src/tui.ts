@@ -22,12 +22,14 @@ import {
   loadMossSettings,
   saveMossSettings,
   type PermissionMode,
+  type ToolDisplayMode,
 } from './settings.js';
 import { loadModelsStore, resolveActiveProfile, setDefaultProfile, upsertModelProfile } from './store.js';
+import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
 import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.1';
+const MOSS_VERSION = '0.2.2';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -54,6 +56,7 @@ export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { cmd: '/permissions', desc: '切换执行权限模式：Turbo 全自动(默认) / Auto / Review' },
   { cmd: '/key', desc: '快捷更换当前模型的 API Key（掩码输入 + 覆盖前在线探活）' },
   { cmd: '/probe', desc: '快速对当前已连 RDK 板卡做一次只读硬件/温度体检' },
+  { cmd: '/verbose', desc: '切换工具日志显示：极简折叠(默认) / 逐条展开' },
   { cmd: '/tools', desc: '查看已挂载的 16 个 RDK MCP 工具及实时就绪状态' },
   { cmd: '/skills', desc: '查看已加载的 Moss 通用诊断 Skill 与官方文档桥接' },
   { cmd: '/doctor', desc: '检查 Moss 运行环境、模型配置、板卡连接与工具状态' },
@@ -660,7 +663,9 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   const engine = new MossEngineClient();
   const history: string[] = [];
   const sessionApprovedKeys = new Set<string>();
-  let permissionMode: PermissionMode = loadMossSettings().permissionMode;
+  const initialSettings = loadMossSettings();
+  let permissionMode: PermissionMode = initialSettings.permissionMode;
+  let toolDisplayMode: ToolDisplayMode = initialSettings.toolDisplay ?? 'compact';
 
   let activeProfile: ModelProfile | null = opts.useChatGptAuth
     ? null
@@ -677,6 +682,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   let busy = false;
   let streamedAnyText = false;
   let spinnerTimer: NodeJS.Timeout | null = null;
+  let spinnerLabel = '';
   const spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   let spinnerIdx = 0;
 
@@ -688,15 +694,36 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
     }
   };
 
-  const startSpinner = (label: string) => {
-    stopSpinner();
+  const renderSpinnerFrame = () => {
     if (!output.isTTY) return;
-    spinnerIdx = 0;
-    spinnerTimer = setInterval(() => {
-      const f = spinnerFrames[spinnerIdx++ % spinnerFrames.length];
-      output.write(`\r\x1b[2K${C.cyan}${f}${C.reset} ${C.dim}${label}${C.reset}`);
-    }, 90);
+    const f = spinnerFrames[spinnerIdx++ % spinnerFrames.length];
+    const maxCols = Math.max(40, (output.columns || 90) - 4);
+    const safeLabel = truncateVisual(spinnerLabel, maxCols);
+    output.write(`\r\x1b[2K${C.cyan}${f}${C.reset} ${C.dim}${safeLabel}${C.reset}`);
   };
+
+  const startSpinner = (label: string) => {
+    spinnerLabel = label;
+    if (!output.isTTY) return;
+    if (spinnerTimer) {
+      renderSpinnerFrame();
+      return;
+    }
+    spinnerIdx = 0;
+    renderSpinnerFrame();
+    spinnerTimer = setInterval(renderSpinnerFrame, 90);
+  };
+
+  const presenter = new ToolActivityPresenter(toolDisplayMode, {
+    onPrintLine: (line) => {
+      stopSpinner();
+      console.log(line);
+    },
+    onSpinnerText: (text) => {
+      startSpinner(text);
+    },
+    getColumns: () => output.columns || 90,
+  });
 
   const printBanner = () => {
     const dev = getActiveDeviceSummary();
@@ -786,6 +813,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   let turnDoneResolver: (() => void) | null = null;
 
   engine.on('delta', (text: string) => {
+    presenter.flushInspectBatch();
     stopSpinner();
     if (!streamedAnyText) {
       output.write(`\n${C.cyan}${C.bold}Moss ▸${C.reset} `);
@@ -795,21 +823,11 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   });
 
   engine.on('tool', (ev: ToolEvent) => {
-    stopSpinner();
     if (streamedAnyText) {
       output.write('\n');
       streamedAnyText = false;
     }
-    if (ev.status === 'started') {
-      const detail = ev.detail ? ` ${C.dim}${ev.detail}${C.reset}` : '';
-      console.log(`  ${C.yellow}⚙${C.reset} ${C.bold}${ev.name}${C.reset}${detail}`);
-      startSpinner(`执行 ${ev.name}...`);
-    } else if (ev.status === 'completed') {
-      console.log(`  ${C.green}✓${C.reset} ${C.dim}${ev.name} 完成${C.reset}`);
-      startSpinner('Moss 正在整理结果...');
-    } else {
-      console.log(`  ${C.red}✗${C.reset} ${ev.name} 失败`);
-    }
+    presenter.handleEvent(ev);
   });
 
   engine.on('approval', async (req: ApprovalRequestEvent) => {
@@ -826,6 +844,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       return;
     }
 
+    presenter.flushInspectBatch();
     stopSpinner();
     if (streamedAnyText) {
       output.write('\n');
@@ -867,6 +886,8 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   });
 
   engine.on('turnCompleted', (info: { status: string; error: string | null }) => {
+    presenter.flushInspectBatch();
+    presenter.resetTurn();
     stopSpinner();
     if (streamedAnyText) {
       output.write('\n');
@@ -896,6 +917,9 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   process.on('SIGINT', onSigInt);
 
   try {
+    if (output.isTTY) {
+      output.write('\x1b]0;Moss — RDK Robotics Agent\x07');
+    }
     printBanner();
 
     // First-time onboarding: if no model configured yet, offer instant /model setup right inside Moss!
@@ -940,6 +964,23 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
             console.log(`  ${C.cyan}${s.cmd.padEnd(14)}${C.reset} ${s.desc}`);
           }
           console.log(`${C.dim}\n提示：输入框打 / 即实时弹出候选；↑/↓ 选命令，Tab 补全，Enter 执行；生成时按 Ctrl+C 中断。${C.reset}\n`);
+          continue;
+        }
+
+        if (lower === '/verbose' || lower === '/compact') {
+          const arg = rest[0]?.toLowerCase();
+          if (lower === '/compact' || arg === 'off' || arg === 'compact') {
+            toolDisplayMode = 'compact';
+          } else if (arg === 'on' || arg === 'verbose') {
+            toolDisplayMode = 'verbose';
+          } else {
+            toolDisplayMode = toolDisplayMode === 'compact' ? 'verbose' : 'compact';
+          }
+          presenter.setMode(toolDisplayMode);
+          saveMossSettings({ toolDisplay: toolDisplayMode });
+          console.log(
+            `${C.green}✅ 工具显示已切换为：${toolDisplayMode === 'compact' ? '极简折叠模式（只读检查合并为 1 行）' : '详细模式（每条工具单行展开）'}${C.reset}\n`,
+          );
           continue;
         }
 
@@ -1076,6 +1117,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
               : '请用只读探针查一下当前默认 RDK 设备的型号、固件、温度、BPU 占用、内存、磁盘、相机和 ROS 状态，给出简洁报告。';
           busy = true;
           streamedAnyText = false;
+          presenter.resetTurn();
           startSpinner('Moss 正在探测板卡...');
           await new Promise<void>((res) => {
             turnDoneResolver = res;
@@ -1102,6 +1144,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
 
       busy = true;
       streamedAnyText = false;
+      presenter.resetTurn();
       startSpinner('Moss 正在思考...');
       await new Promise<void>((res) => {
         turnDoneResolver = res;

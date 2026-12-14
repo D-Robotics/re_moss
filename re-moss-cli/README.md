@@ -2,7 +2,7 @@
 
 Standalone CLI agent for D-Robotics RDK boards (X3 / X5 / Ultra / S100 / S600) and Linux robotics devices.
 
-- **Pure Moss interactive TUI** with real-time `/` slash command autocomplete (`↑/↓` select · `Tab` complete · `Enter` run)
+- **Pure Moss interactive TUI** with real-time `/` slash command autocomplete (`↑/↓` select · `Tab` complete · `Enter` run) and minimalist collapsible tool output (`/verbose` to expand)
 - **Zero-interruption Turbo permissions by default** + in-app `/permissions` switcher (`Turbo` / `Auto` / `Review`)
 - **In-app `/model` & `/key`**: configure Base URL, masked API Key (`0600` secret store), pick models from live `/models`, and hot-switch without restarting
 - **In-app `/device`**: scan local `/24` LAN or connect via IP + user + masked password — no manual `export` env vars required
@@ -15,7 +15,7 @@ Standalone CLI agent for D-Robotics RDK boards (X3 / X5 / Ultra / S100 / S600) a
 Requires **Node.js >= 22**.
 
 ```bash
-npm install -g https://github.com/D-Robotics/re_moss/releases/download/v0.2.1/re-moss-0.2.1.tgz
+npm install -g https://github.com/D-Robotics/re_moss/releases/download/v0.2.2/re-moss-0.2.2.tgz
 ```
 
 ## Quick Start
@@ -30,4 +30,5 @@ Inside Moss, type **`/`** to see all interactive commands:
 - `/permissions` — Switch permission mode: `Turbo` (default, fully automatic) / `Auto` / `Review`
 - `/key` — Rotate API Key safely (masked input + live probe)
 - `/probe` — Instant read-only board hardware/thermal/camera/ROS health check
+- `/verbose` — Toggle minimalist collapsed tool summary (default) vs expanded single-line log
 - `/tools` / `/skills` / `/doctor` / `/new` / `/help` / `/exit`

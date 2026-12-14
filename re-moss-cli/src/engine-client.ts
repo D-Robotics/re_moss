@@ -24,6 +24,9 @@ export interface ToolEvent {
   id: string;
   kind: 'mcp' | 'command' | 'file';
   name: string;
+  server?: string;
+  tool?: string;
+  args?: Record<string, unknown>;
   detail?: string;
   status: 'started' | 'completed' | 'failed';
   outputSnippet?: string;
@@ -580,14 +583,23 @@ export class MossEngineClient extends EventEmitter {
             : 'completed';
 
       if (itemType === 'mcpToolCall') {
-        const toolName = `${String(item.server || 'mcp')}/${String(item.tool || 'tool')}`;
-        const argsStr = item.arguments ? JSON.stringify(item.arguments).slice(0, 120) : '';
+        const server = String(item.server || 'mcp');
+        const tool = String(item.tool || 'tool');
+        const toolName = `${server}/${tool}`;
+        const rawArgs =
+          item.arguments && typeof item.arguments === 'object'
+            ? (item.arguments as Record<string, unknown>)
+            : undefined;
+        const argsStr = rawArgs ? JSON.stringify(rawArgs).slice(0, 120) : '';
         const resContent = (item.result as { content?: Array<{ text?: string }> } | undefined)
           ?.content?.[0]?.text;
         const ev: ToolEvent = {
           id: String(item.id || ''),
           kind: 'mcp',
           name: toolName,
+          server,
+          tool,
+          args: rawArgs,
           detail: argsStr,
           status,
           outputSnippet: resContent?.slice(0, 140),

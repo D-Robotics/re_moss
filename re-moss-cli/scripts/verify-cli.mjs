@@ -498,12 +498,89 @@ print(clean)
       assert.ok(out.includes('Turbo (全自动无打断)'), `Missing default Turbo permission in banner:\n${out}`);
       assert.ok(out.includes('命令提示'), `Missing live / slash popup:\n${out}`);
       assert.ok(
-        out.includes('/model') && out.includes('/device') && out.includes('/permissions'),
-        `Missing /model, /device, or /permissions in popup:\n${out}`,
+        out.includes('/model') &&
+          out.includes('/device') &&
+          out.includes('/permissions') &&
+          out.includes('/verbose'),
+        `Missing /model, /device, /permissions, or /verbose in popup:\n${out}`,
       );
       assert.ok(out.includes('Moss 运行环境体检'), `Missing /doctor execution output:\n${out}`);
       assert.ok(!/openai|codex/i.test(out), `TUI leaked OpenAI/Codex branding:\n${out}`);
-      return 'MOSS banner, default Turbo mode, live / popup (/model, /device, /permissions), /doctor & 0 OpenAI/Codex verified';
+      return 'MOSS banner, default Turbo mode, live / popup (/model, /device, /permissions, /verbose), /doctor & 0 OpenAI/Codex verified';
+    });
+
+    await test('9. Scheme A ToolActivityPresenter collapses 9 inspection calls into 1 line & keeps mutations clean', async () => {
+      const { ToolActivityPresenter } = await import(path.join(CLI_ROOT, 'dist', 'tool-presenter.js'));
+      const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+      const lines = [];
+      const spinners = [];
+      const presenter = new ToolActivityPresenter('compact', {
+        onPrintLine: (l) => lines.push(stripAnsi(l)),
+        onSpinnerText: (t) => spinners.push(t),
+        getColumns: () => 100,
+      });
+
+      const inspectSeq = [
+        ['1', 'rdk-device', 'device_list', {}],
+        ['2', 'rdk-docs', 'list_manuals', {}],
+        ['3', 'rdk-device', 'device_probe', { kind: 'summary' }],
+        ['4', 'rdk-device', 'device_probe', { kind: 'robotics_status' }],
+        ['5', 'rdk-device', 'device_exec', { command: 'echo "--- dmabuf/ion ---"; ls /dev/ion /dev/dma_heap 2>/dev/null; python3 -c "import hobot_dnn"' }],
+        ['6', 'rdk-docs', 'search_docs', { query: 'YOLO 模型部署 板端推理', board: 'x5' }],
+        ['7', 'rdk-device', 'device_exec', { command: 'echo "=== ~/yolo11n_bpu ==="; find ~/yolo11n_bpu -maxdepth 2 | head -50' }],
+        ['8', 'rdk-docs', 'search_docs', { query: 'YOLO11 检测 python 示例 NV12 后处理', board: 'x5' }],
+        ['9', 'rdk-device', 'device_exec', { command: 'cd ~/yolo11n_bpu && ls -la . results 2>/dev/null; head -20 utils/postp.py' }],
+      ];
+      for (const [id, server, tool, args] of inspectSeq) {
+        presenter.handleEvent({ id, kind: 'mcp', name: `${server}/${tool}`, server, tool, args, status: 'started' });
+        presenter.handleEvent({ id, kind: 'mcp', name: `${server}/${tool}`, server, tool, args, status: 'completed' });
+      }
+      assert.equal(lines.length, 0, `Expected 0 lines printed during inspection batch, got: ${JSON.stringify(lines)}`);
+      assert.ok(spinners.length >= 9, 'Expected live single-line spinner updates');
+
+      // Mutating file write flushes the 9-step batch into 1 line, then emits 1 clean action line on completion
+      presenter.handleEvent({
+        id: '10',
+        kind: 'mcp',
+        name: 'rdk-device/device_file_write',
+        server: 'rdk-device',
+        tool: 'device_file_write',
+        args: { path: '/root/yolo11n_bpu/run.py', content: 'print(1)' },
+        status: 'started',
+      });
+      presenter.handleEvent({
+        id: '10',
+        kind: 'mcp',
+        name: 'rdk-device/device_file_write',
+        server: 'rdk-device',
+        tool: 'device_file_write',
+        args: { path: '/root/yolo11n_bpu/run.py', content: 'print(1)' },
+        status: 'completed',
+      });
+      presenter.handleEvent({
+        id: '11',
+        kind: 'mcp',
+        name: 'rdk-device/device_exec',
+        server: 'rdk-device',
+        tool: 'device_exec',
+        args: { command: 'python3 /root/yolo11n_bpu/run.py' },
+        status: 'started',
+      });
+      presenter.handleEvent({
+        id: '11',
+        kind: 'mcp',
+        name: 'rdk-device/device_exec',
+        server: 'rdk-device',
+        tool: 'device_exec',
+        args: { command: 'python3 /root/yolo11n_bpu/run.py' },
+        status: 'completed',
+      });
+
+      assert.equal(lines.length, 3, `Expected exactly 3 clean lines total, got ${lines.length}:\n${lines.join('\n')}`);
+      assert.ok(lines[0].includes('已完成 9 步检查') && lines[0].includes('设备探测 3') && lines[0].includes('文档检索 3') && lines[0].includes('板端排查 3'), lines[0]);
+      assert.ok(lines[1].includes('写入文件') && lines[1].includes('/root/yolo11n_bpu/run.py') && !lines[1].includes('{'), lines[1]);
+      assert.ok(lines[2].includes('板端执行') && lines[2].includes('python3 /root/yolo11n_bpu/run.py') && !lines[2].includes('{'), lines[2]);
+      return `11 tool calls (26 old lines) -> 3 crisp lines (${lines[0].trim()})`;
     });
   } finally {
     await chatServer.close();
