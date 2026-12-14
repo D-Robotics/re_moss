@@ -1,4 +1,4 @@
-# `@d-robotics/re-moss` (`re-moss`)
+# `re-moss`
 
 Standalone CLI agent for D-Robotics RDK boards (X3 / X5 / Ultra / S100 / S600) and Linux robotics devices, powered by OpenAI Codex CLI.
 
@@ -16,7 +16,7 @@ Ships self-contained with:
 Requires **Node.js >= 22**.
 
 ```bash
-npm install -g @d-robotics/re-moss
+npm install -g re-moss
 ```
 
 ## Quick Start

@@ -85,7 +85,7 @@ export function findCodexBinary(): { command: string; prefixArgs: string[]; disp
   }
 
   throw new Error(
-    'Codex CLI binary not found. Reinstall @d-robotics/re-moss or set CODEX_BIN=/path/to/codex.',
+    'Codex CLI binary not found. Reinstall re-moss or set CODEX_BIN=/path/to/codex.',
   );
 }
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Bundles rdk-device-mcp compiled output, global RDK protocol, and verified local
- * skills into ./bundled/ so `@d-robotics/re-moss` is 100% self-contained when
- * installed globally from npm (`npm install -g @d-robotics/re-moss`).
+ * skills into ./bundled/ so `re-moss` is 100% self-contained when
+ * installed globally from npm (`npm install -g re-moss`).
  */
 
 import { execFileSync } from 'node:child_process';
