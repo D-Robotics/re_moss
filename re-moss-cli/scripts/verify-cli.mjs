@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_ROOT = path.resolve(__dirname, '..');
-const BIN = path.join(CLI_ROOT, 'dist', 'index.js');
+const BIN = process.env.RE_MOSS_BIN || path.join(CLI_ROOT, 'dist', 'index.js');
 const BOARD_HOST = process.env.RE_MOSS_DEVICE_HOST || '192.168.127.10';
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 're-moss-cli-test-'));

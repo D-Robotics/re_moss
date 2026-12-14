@@ -367,7 +367,7 @@ function handleDoctor(): void {
 
   try {
     const bin = findCodexBinary();
-    check('Codex CLI binary', true, bin);
+    check('Codex CLI binary', true, bin.display);
   } catch (err) {
     check('Codex CLI binary', false, err instanceof Error ? err.message : String(err));
   }

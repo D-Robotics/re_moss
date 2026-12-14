@@ -1,17 +1,51 @@
 {
-  "name": "@re-moss/cli",
+  "name": "@d-robotics/re-moss",
   "version": "0.1.0",
-  "description": "Standalone RDK robotics CLI launcher for Codex (model wizard, multi-profile config, Responses<->Chat proxy, auto-wired RDK MCP & skills)",
+  "description": "Standalone RDK robotics CLI agent powered by Codex — interactive model wizard, transparent Responses<->Chat proxy, 16 verified zero-login RDK MCP tools, and board-agnostic diagnostics skill",
+  "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/D-Robotics/re_moss.git",
+    "directory": "re-moss-cli"
+  },
+  "homepage": "https://github.com/D-Robotics/re_moss#readme",
+  "keywords": [
+    "rdk",
+    "d-robotics",
+    "robotics",
+    "codex",
+    "mcp",
+    "agent",
+    "ros2",
+    "tros",
+    "cli"
+  ],
   "bin": {
     "re-moss": "./dist/index.js"
   },
+  "files": [
+    "dist",
+    "bundled",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/index.js",
+    "bundle": "node scripts/bundle-assets.mjs",
+    "build": "tsc -p tsconfig.json && chmod +x dist/index.js && npm run bundle",
+    "prepack": "npm run build",
     "test": "node scripts/verify-cli.mjs"
   },
   "engines": {
     "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.20.2",
+    "@openai/codex": "^0.177.0",
+    "ssh2": "^1.17.0",
+    "zod": "^3.25.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

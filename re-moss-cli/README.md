@@ -1,63 +1,54 @@
-# `@re-moss/cli` (`re-moss`)
+# `@d-robotics/re-moss` (`re-moss`)
 
-Zero-runtime-dependency CLI launcher for `re_moss`: wraps Codex CLI with interactive user model configuration, multi-profile switching, isolated `0600` secret storage, live connectivity + tool-calling probing, transparent local `Responses ↔ Chat Completions` proxying, and auto-wired RDK MCP servers (`rdk-device` + `rdk-docs@0.3.0`), global operating protocol, and verified skills.
+Standalone CLI agent for D-Robotics RDK boards (X3 / X5 / Ultra / S100 / S600) and Linux robotics devices, powered by OpenAI Codex CLI.
+
+Ships self-contained with:
+- **Bundled Codex CLI** (`@openai/codex`) — zero separate CLI install
+- **16 zero-login verified MCP tools**:
+  - 10 hardened `rdk-device` tools (`device_list`, `device_connect`, `device_exec`, `device_process`, `device_file_read`, `device_file_write`, `device_sync`, `device_probe`, `device_fleet_probe`, `schematic_read`)
+  - 6 pinned read-only `rdk-docs-mcp@0.3.0` tools (official docs + 28+ official RDK skills)
+- **Interactive model & key wizard** (`re-moss model add` / `re-moss model key`) supporting OpenAI, Volcengine Ark, Alibaba DashScope, DeepSeek, OpenRouter, Ollama, LM Studio, or any custom gateway
+- **Transparent local `Responses ↔ Chat Completions` proxy** (auto-detected per profile, supports Codex namespaced MCP tool calling & streaming SSE)
+- **Global board-agnostic operating protocol + 5-gate verified `rdk-board-diagnostics` skill**
+
+## Install
+
+Requires **Node.js >= 22**.
+
+```bash
+npm install -g @d-robotics/re-moss
+```
 
 ## Quick Start
 
 ```bash
-cd re-moss-cli
-npm install
-npm run build
-npm link   # installs global `re-moss` command
-```
-
-### 1. Configure a model interactively (preset + custom URL/model/key/advanced params)
-```bash
+# 1. Interactive model & API key setup (or just run `re-moss` on first launch)
 re-moss model add
-```
-Rotate an existing profile's API key in 3 seconds (masked prompt + live probe before overwriting):
-```bash
-re-moss model key [profile-name]
-```
-Or non-interactively:
-```bash
-node dist/index.js model add \
-  --name deepseek \
-  --preset deepseek \
-  --model deepseek-chat \
-  --api-key-env DEEPSEEK_API_KEY \
-  --reasoning medium \
-  --temperature 0.2 \
-  --default
-```
 
-### 2. Manage & test profiles
-```bash
-node dist/index.js model list
-node dist/index.js model show
-node dist/index.js model test
-node dist/index.js model use <name>
-node dist/index.js doctor
-```
-
-### 3. Launch Codex with your model + RDK board
-```bash
+# 2. Export your RDK board credentials (never written to plaintext config)
 export RE_MOSS_DEVICE_HOST=192.168.127.10
 export RE_MOSS_DEVICE_USER=root
-export RE_MOSS_DEVICE_PASSWORD=<board-password>
+export RE_MOSS_DEVICE_PASSWORD=<your-board-password>
 
-# Interactive session with default model profile
-node dist/index.js
+# 3. Start coding & debugging on your RDK board
+re-moss
+```
 
-# Switch profile or override model on the fly
-node dist/index.js -p deepseek
-node dist/index.js --use-chatgpt-auth
+## Common Commands
 
-# Non-interactive task
-node dist/index.js exec "连上板子做一次全面体检"
+```bash
+re-moss doctor                  # Verify bundled Codex, RDK MCP, protocol, skill & active model
+re-moss model add               # Interactive wizard (preset/URL/model/key/advanced params + live probe)
+re-moss model key [name]        # Rotate API key (masked input + live probe before overwriting)
+re-moss model list              # List model profiles (keys always masked)
+re-moss model use <name>        # Switch default profile
+re-moss model test [name]       # Run connectivity, protocol & tool-calling probe
+re-moss -p <name>               # Launch with a specific model profile
+re-moss --use-chatgpt-auth      # Launch using existing ~/.codex/auth.json ChatGPT login
+re-moss exec "给板子做一次全面体检"  # Run a non-interactive task
 ```
 
 ## Security Model
 - `~/.re_moss/models.json` stores **zero plaintext API keys** (only env var references or secret store keys).
-- `~/.re_moss/secrets.env` is written with mode `0600` and injected into the child process environment at launch.
-- When a provider only supports `/v1/chat/completions`, `re-moss` launches an ephemeral loopback proxy bound strictly to `127.0.0.1` protected by a per-process random bearer token and shuts it down automatically on exit.
+- `~/.re_moss/secrets.env` is stored with `chmod 600` and injected into the child process environment at launch.
+- When an upstream provider only supports `/v1/chat/completions`, `re-moss` starts an ephemeral loopback proxy strictly on `127.0.0.1` protected by a per-process random bearer token and shuts it down on exit.

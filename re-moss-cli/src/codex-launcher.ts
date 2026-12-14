@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { probeModelProfile } from './probe.js';
 import { startResponsesToChatProxy, type RunningResponsesProxy } from './responses-proxy.js';
@@ -10,20 +11,65 @@ import { upsertModelProfile } from './store.js';
 import type { ModelProfile, ResolvedProtocol } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
 export const CLI_ROOT = path.resolve(__dirname, '..');
 export const REPO_ROOT = path.resolve(CLI_ROOT, '..');
 
 export function resolveReMossAssets() {
-  const mcpEntry = path.join(REPO_ROOT, 'rdk-device-mcp', 'dist', 'index.js');
-  const protocolFile = path.join(REPO_ROOT, 'rdk-device-mcp', 'rdk-instructions.md');
-  const skillsDir = path.join(REPO_ROOT, '.agents', 'skills');
+  const bundledRoot = path.join(CLI_ROOT, 'bundled');
+  const bundledMcp = path.join(bundledRoot, 'rdk-device-mcp', 'index.js');
+  const bundledProtocol = path.join(bundledRoot, 'rdk-instructions.md');
+  const bundledSkills = path.join(bundledRoot, 'skills');
+
+  const mcpEntry = fs.existsSync(bundledMcp)
+    ? bundledMcp
+    : path.join(REPO_ROOT, 'rdk-device-mcp', 'dist', 'index.js');
+  const protocolFile = fs.existsSync(bundledProtocol)
+    ? bundledProtocol
+    : path.join(REPO_ROOT, 'rdk-device-mcp', 'rdk-instructions.md');
+  const skillsDir = fs.existsSync(bundledSkills)
+    ? bundledSkills
+    : path.join(REPO_ROOT, '.agents', 'skills');
+
   return { mcpEntry, protocolFile, skillsDir };
 }
 
-export function findCodexBinary(): string {
+export function findCodexBinary(): { command: string; prefixArgs: string[]; display: string } {
   if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
-    return process.env.CODEX_BIN;
+    return { command: process.env.CODEX_BIN, prefixArgs: [], display: process.env.CODEX_BIN };
   }
+
+  // 1. Prefer bundled @openai/codex npm dependency (works out of the box on macOS/Linux/Windows)
+  try {
+    const codexPkgJson = require.resolve('@openai/codex/package.json');
+    const codexPkgDir = path.dirname(codexPkgJson);
+    const codexBinJs = path.join(codexPkgDir, 'bin', 'codex.js');
+    if (fs.existsSync(codexBinJs)) {
+      return {
+        command: process.execPath,
+        prefixArgs: [codexBinJs],
+        display: `@openai/codex (${codexBinJs})`,
+      };
+    }
+  } catch {
+    // Fall through to system/app search
+  }
+
+  // 2. System PATH `codex`
+  try {
+    const found = execFileSync(process.platform === 'win32' ? 'where' : 'which', ['codex'], {
+      encoding: 'utf8',
+    })
+      .split(/\r?\n/)[0]
+      ?.trim();
+    if (found && fs.existsSync(found)) {
+      return { command: found, prefixArgs: [], display: found };
+    }
+  } catch {
+    // Fall through
+  }
+
+  // 3. macOS desktop app fallback
   const candidates = [
     path.join(
       os.homedir(),
@@ -33,16 +79,13 @@ export function findCodexBinary(): string {
     '/Applications/Codex.app/Contents/Resources/codex',
   ];
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    if (fs.existsSync(c)) {
+      return { command: c, prefixArgs: [], display: c };
+    }
   }
-  try {
-    const found = execFileSync('which', ['codex'], { encoding: 'utf8' }).trim();
-    if (found) return found;
-  } catch {
-    // Fall through
-  }
+
   throw new Error(
-    'Codex CLI binary not found. Install @openai/codex or set CODEX_BIN=/path/to/codex.',
+    'Codex CLI binary not found. Reinstall @d-robotics/re-moss or set CODEX_BIN=/path/to/codex.',
   );
 }
 
@@ -254,7 +297,7 @@ export async function launchCodexWithReMoss(opts: LaunchCodexOptions): Promise<n
 
   try {
     const exitCode = await new Promise<number>((resolve, reject) => {
-      const child = spawn(codexBin, opts.codexArgs, {
+      const child = spawn(codexBin.command, [...codexBin.prefixArgs, ...opts.codexArgs], {
         cwd: opts.cwd || process.cwd(),
         env: childEnv,
         stdio: 'inherit',
