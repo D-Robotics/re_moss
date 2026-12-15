@@ -29,7 +29,7 @@ import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
 import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.3';
+const MOSS_VERSION = '0.2.4';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -457,8 +457,13 @@ async function runDeviceInteractiveMenu(): Promise<boolean> {
         privateKeyPath = (await rl.question('私钥文件路径 (例如 ~/.ssh/id_ed25519): ')).trim();
       } else {
         rl.pause();
-        password = await readSecretMasked('SSH 密码 (hidden): ');
+        const pw = await readSecretMasked('SSH 密码（掩码隐藏，Ctrl+C 取消）：');
         rl.resume();
+        if (pw === null) {
+          console.log(`${C.yellow}已取消设备添加，返回 Moss 对话。${C.reset}`);
+          return false;
+        }
+        password = pw;
       }
 
       process.stdout.write(`${C.dim}正在通过 SSH 验证 ${user}@${host}:${port}...${C.reset}`);
@@ -948,7 +953,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         history.push(line);
       }
 
-      // Handle slash commands locally (never sent to LLM!)
+      // Handle slash commands locally (never sent to LLM, never crash the Moss session!)
       if (line.startsWith('/')) {
         const [cmd, ...rest] = line.split(/\s+/);
         const lower = cmd.toLowerCase();
@@ -958,7 +963,8 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
           break;
         }
 
-        if (lower === '/help') {
+        try {
+          if (lower === '/help') {
           console.log(`\n${C.bold}${C.cyan}Moss 斜杠命令：${C.reset}`);
           for (const s of SLASH_COMMANDS) {
             console.log(`  ${C.cyan}${s.cmd.padEnd(14)}${C.reset} ${s.desc}`);
@@ -1133,6 +1139,11 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         }
 
         console.log(`${C.yellow}未知命令 "${cmd}"，输入 / 查看全部可用命令。${C.reset}\n`);
+        } catch (err) {
+          console.log(
+            `${C.yellow}⚠️  操作未完成：${err instanceof Error ? err.message : String(err)}（已返回 Moss 对话）${C.reset}\n`,
+          );
+        }
         continue;
       }
 

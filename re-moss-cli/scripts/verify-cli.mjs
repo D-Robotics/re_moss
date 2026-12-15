@@ -583,9 +583,9 @@ print(clean)
       return `11 tool calls (26 old lines) -> 3 crisp lines (${lines[0].trim()})`;
     });
 
-    await test('10. Chinese /model wizard presets & auto profile naming work cleanly', async () => {
+    await test('10. Chinese /model wizard presets, auto naming & messy URL extraction never crash', async () => {
       const { MODEL_PRESETS } = await import(path.join(CLI_ROOT, 'dist', 'presets.js'));
-      const { suggestProfileName } = await import(path.join(CLI_ROOT, 'dist', 'wizard.js'));
+      const { extractValidBaseUrl, suggestProfileName } = await import(path.join(CLI_ROOT, 'dist', 'wizard.js'));
       assert.equal(MODEL_PRESETS[0].id, 'custom', 'Custom gateway should be default option [1]');
       for (const p of MODEL_PRESETS) {
         assert.ok(!/OpenAI API|OpenAI-Compatible/i.test(`${p.label} ${p.hint}`), `Preset label leaked OpenAI phrasing: ${p.label}`);
@@ -594,7 +594,13 @@ print(clean)
       assert.equal(n1, 'aliyun-deepseek-v4.1-flash');
       const n2 = suggestProfileName('ollama', 'http://127.0.0.1:11434/v1', 'qwen3:32b');
       assert.equal(n2, 'ollama-qwen3-32b');
-      return `default=[1] custom, auto-names: ${n1}, ${n2}`;
+
+      // Messy paste with stray prefix (exact bug from live screenshot) should auto-extract cleanly
+      const messy = extractValidBaseUrl('uiErY https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1');
+      assert.ok(messy && messy.extracted && messy.url === 'https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1');
+      // Totally invalid URL returns null instead of throwing
+      assert.equal(extractValidBaseUrl('not-a-url-at-all'), null);
+      return `default=[1] custom, messy URL auto-extracted, invalid URL safe-null`;
     });
   } finally {
     await chatServer.close();
