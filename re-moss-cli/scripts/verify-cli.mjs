@@ -582,6 +582,20 @@ print(clean)
       assert.ok(lines[2].includes('板端执行') && lines[2].includes('python3 /root/yolo11n_bpu/run.py') && !lines[2].includes('{'), lines[2]);
       return `11 tool calls (26 old lines) -> 3 crisp lines (${lines[0].trim()})`;
     });
+
+    await test('10. Chinese /model wizard presets & auto profile naming work cleanly', async () => {
+      const { MODEL_PRESETS } = await import(path.join(CLI_ROOT, 'dist', 'presets.js'));
+      const { suggestProfileName } = await import(path.join(CLI_ROOT, 'dist', 'wizard.js'));
+      assert.equal(MODEL_PRESETS[0].id, 'custom', 'Custom gateway should be default option [1]');
+      for (const p of MODEL_PRESETS) {
+        assert.ok(!/OpenAI API|OpenAI-Compatible/i.test(`${p.label} ${p.hint}`), `Preset label leaked OpenAI phrasing: ${p.label}`);
+      }
+      const n1 = suggestProfileName('custom', 'https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'deepseek-v4.1-flash');
+      assert.equal(n1, 'aliyun-deepseek-v4.1-flash');
+      const n2 = suggestProfileName('ollama', 'http://127.0.0.1:11434/v1', 'qwen3:32b');
+      assert.equal(n2, 'ollama-qwen3-32b');
+      return `default=[1] custom, auto-names: ${n1}, ${n2}`;
+    });
   } finally {
     await chatServer.close();
     try {
