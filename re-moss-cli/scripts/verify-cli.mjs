@@ -586,21 +586,25 @@ print(clean)
     await test('10. Chinese /model wizard presets, auto naming & messy URL extraction never crash', async () => {
       const { MODEL_PRESETS } = await import(path.join(CLI_ROOT, 'dist', 'presets.js'));
       const { extractValidBaseUrl, suggestProfileName } = await import(path.join(CLI_ROOT, 'dist', 'wizard.js'));
+      const { validateProfileName } = await import(path.join(CLI_ROOT, 'dist', 'store.js'));
       assert.equal(MODEL_PRESETS[0].id, 'custom', 'Custom gateway should be default option [1]');
       for (const p of MODEL_PRESETS) {
         assert.ok(!/OpenAI API|OpenAI-Compatible/i.test(`${p.label} ${p.hint}`), `Preset label leaked OpenAI phrasing: ${p.label}`);
       }
-      const n1 = suggestProfileName('custom', 'https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'deepseek-v4.1-flash');
-      assert.equal(n1, 'aliyun-deepseek-v4.1-flash');
+      const n1 = suggestProfileName('custom', 'https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'deepseek-v4.1-flash-1214');
+      assert.equal(n1, 'aliyun-deepseek-v4.1-flash-1214');
+      // Must pass store.validateProfileName (dots in version numbers like v4.1 must be accepted!)
+      assert.equal(validateProfileName(n1), n1);
       const n2 = suggestProfileName('ollama', 'http://127.0.0.1:11434/v1', 'qwen3:32b');
       assert.equal(n2, 'ollama-qwen3-32b');
+      assert.equal(validateProfileName(n2), n2);
 
       // Messy paste with stray prefix (exact bug from live screenshot) should auto-extract cleanly
       const messy = extractValidBaseUrl('uiErY https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1');
       assert.ok(messy && messy.extracted && messy.url === 'https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1');
       // Totally invalid URL returns null instead of throwing
       assert.equal(extractValidBaseUrl('not-a-url-at-all'), null);
-      return `default=[1] custom, messy URL auto-extracted, invalid URL safe-null`;
+      return `default=[1] custom, dotted auto-name ${n1} validated, messy URL extracted`;
     });
   } finally {
     await chatServer.close();

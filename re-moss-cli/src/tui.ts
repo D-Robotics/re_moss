@@ -29,7 +29,7 @@ import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
 import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.4';
+const MOSS_VERSION = '0.2.5';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {

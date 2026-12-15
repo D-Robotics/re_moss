@@ -17,9 +17,9 @@ export function normalizeBaseUrl(raw: string): string {
 
 export function validateProfileName(name: string): string {
   const cleaned = name.trim();
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/.test(cleaned)) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(cleaned)) {
     throw new Error(
-      `Invalid profile name "${name}". Use 1-48 chars matching ^[a-zA-Z0-9][a-zA-Z0-9_-]*$.`,
+      `Invalid profile name "${name}". Use 1-48 chars matching ^[a-zA-Z0-9][a-zA-Z0-9._-]*$.`,
     );
   }
   return cleaned;
