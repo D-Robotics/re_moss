@@ -29,7 +29,7 @@ import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
 import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.5';
+const MOSS_VERSION = '0.2.6';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -55,9 +55,6 @@ export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { cmd: '/device', desc: '扫描局域网或连接/切换 RDK 开发板（IP / 用户名 / 掩码密码）' },
   { cmd: '/permissions', desc: '切换执行权限模式：Turbo 全自动(默认) / Auto / Review' },
   { cmd: '/key', desc: '快捷更换当前模型的 API Key（掩码输入 + 覆盖前在线探活）' },
-  { cmd: '/probe', desc: '快速对当前已连 RDK 板卡做一次只读硬件/温度体检' },
-  { cmd: '/verbose', desc: '切换工具日志显示：极简折叠(默认) / 逐条展开' },
-  { cmd: '/tools', desc: '查看已挂载的 16 个 RDK MCP 工具及实时就绪状态' },
   { cmd: '/skills', desc: '查看已加载的 Moss 通用诊断 Skill 与官方文档桥接' },
   { cmd: '/doctor', desc: '检查 Moss 运行环境、模型配置、板卡连接与工具状态' },
   { cmd: '/new', desc: '清空当前上下文，开启一轮全新的 Moss 对话' },
@@ -778,7 +775,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       ),
     );
     console.log(`${C.cyan}╰${hr}╯${C.reset}`);
-    console.log(`${C.dim}输入 / 弹出命令提示 (/model /device /permissions /key /probe /tools /doctor /help)${C.reset}\n`);
+    console.log(`${C.dim}输入 / 弹出命令提示 (/model /device /permissions /key /skills /doctor /new /help)${C.reset}\n`);
   };
 
   const bootEngine = async () => {

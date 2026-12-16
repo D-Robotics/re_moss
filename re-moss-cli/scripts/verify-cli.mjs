@@ -501,12 +501,17 @@ print(clean)
         out.includes('/model') &&
           out.includes('/device') &&
           out.includes('/permissions') &&
-          out.includes('/verbose'),
-        `Missing /model, /device, /permissions, or /verbose in popup:\n${out}`,
+          out.includes('/key') &&
+          out.includes('/skills'),
+        `Missing core slash commands in popup:\n${out}`,
+      );
+      assert.ok(
+        !out.includes('/probe') && !out.includes('/verbose') && !out.includes('/tools'),
+        `Hidden commands (/probe, /verbose, /tools) should not appear in / popup:\n${out}`,
       );
       assert.ok(out.includes('Moss 运行环境体检'), `Missing /doctor execution output:\n${out}`);
       assert.ok(!/openai|codex/i.test(out), `TUI leaked OpenAI/Codex branding:\n${out}`);
-      return 'MOSS banner, default Turbo mode, live / popup (/model, /device, /permissions, /verbose), /doctor & 0 OpenAI/Codex verified';
+      return 'MOSS banner, default Turbo mode, clean / popup (without /probe,/verbose,/tools), /doctor & 0 OpenAI/Codex verified';
     });
 
     await test('9. Scheme A ToolActivityPresenter collapses 9 inspection calls into 1 line & keeps mutations clean', async () => {
