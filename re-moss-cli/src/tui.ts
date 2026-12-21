@@ -7,6 +7,7 @@ import {
   getActiveDeviceSummary,
   loadDevicesStore,
   normalizeDeviceSecretKey,
+  probeDeviceReachable,
   removeSavedDevice,
   scanLanForSshDevices,
   switchSavedDevice,
@@ -29,7 +30,7 @@ import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
 import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.6';
+const MOSS_VERSION = '0.2.7';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -388,13 +389,23 @@ async function runDeviceInteractiveMenu(): Promise<boolean> {
 
     console.log(`\n${C.bold}${C.cyan}=== Moss 设备管理 (/device) ===${C.reset}`);
     if (store.devices.length > 0) {
+      const states = await Promise.all(
+        store.devices.map((d) => probeDeviceReachable(d.host, d.port, 400)),
+      );
       console.log('已保存的 RDK / Linux 设备：');
       store.devices.forEach((d, i) => {
         const mark = store.defaultDeviceId === d.deviceId ? `${C.green}*${C.reset}` : ' ';
-        console.log(`  ${mark} [${i + 1}] ${d.deviceId.padEnd(16)} ${formatDeviceMask(d)}`);
+        const statusBadge = states[i]
+          ? `${C.green}● 在线${C.reset}`
+          : `${C.dim}○ 离线${C.reset}`;
+        console.log(
+          `  ${mark} [${i + 1}] ${statusBadge} ${d.deviceId.padEnd(16)} ${formatDeviceMask(d)}`,
+        );
       });
     } else if (active.device) {
-      console.log(`当前来自环境变量：${formatDeviceMask(active.device)}`);
+      const online = await probeDeviceReachable(active.device.host, active.device.port, 400);
+      const badge = online ? `${C.green}● 在线${C.reset}` : `${C.dim}○ 离线${C.reset}`;
+      console.log(`当前来自环境变量：${badge} ${formatDeviceMask(active.device)}`);
     } else {
       console.log(`${C.dim}尚未连接任何板卡（无需手动 export，直接在此添加即可）。${C.reset}`);
     }
@@ -680,9 +691,65 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       });
 
   let activeBoardLabel = '';
+  let deviceOnline = false;
+  let lastKnownOnline: boolean | null = null;
+  let lastKnownDeviceHost = '';
+  let usbDiscoveryNotified = false;
+  let pendingDeviceNotice: string | null = null;
+  let deviceWatchTimer: NodeJS.Timeout | null = null;
   let lastTokens = 0;
   let busy = false;
   let streamedAnyText = false;
+
+  const updateWindowTitle = () => {
+    if (!output.isTTY) return;
+    const dev = getActiveDeviceSummary();
+    if (dev.device && deviceOnline) {
+      output.write(`\x1b]0;Moss · ● ${dev.device.host}\x07`);
+    } else {
+      output.write('\x1b]0;Moss — RDK Robotics Agent\x07');
+    }
+  };
+
+  const refreshDeviceStatus = async (recordTransition = false): Promise<boolean> => {
+    const dev = getActiveDeviceSummary();
+    if (!dev.device) {
+      deviceOnline = false;
+      activeBoardLabel = '';
+      lastKnownOnline = false;
+      lastKnownDeviceHost = '';
+      // Auto-discover default RDK USB direct connection (192.168.127.10) when no device is saved yet
+      const usbFound = await probeDeviceReachable('192.168.127.10', 22, 450);
+      if (usbFound && !usbDiscoveryNotified) {
+        usbDiscoveryNotified = true;
+        if (recordTransition) {
+          pendingDeviceNotice = `  ${C.cyan}💡${C.reset} ${C.dim}检测到 USB 直连 RDK 设备 (192.168.127.10)，输入 /device 一键连接${C.reset}`;
+        }
+      } else if (!usbFound) {
+        usbDiscoveryNotified = false;
+      }
+      updateWindowTitle();
+      return false;
+    }
+    const hostKey = `${dev.device.user}@${dev.device.host}:${dev.device.port}`;
+    const online = await probeDeviceReachable(dev.device.host, dev.device.port, 500);
+    if (
+      recordTransition &&
+      lastKnownOnline !== null &&
+      lastKnownDeviceHost === hostKey &&
+      online !== lastKnownOnline
+    ) {
+      pendingDeviceNotice = online
+        ? `  ${C.green}●${C.reset} ${C.dim}设备已上线：${dev.device.user}@${dev.device.host}${C.reset}`
+        : `  ${C.dim}○ 设备已断开：${dev.device.user}@${dev.device.host}${C.reset}`;
+    }
+    deviceOnline = online;
+    if (!online) activeBoardLabel = '';
+    lastKnownOnline = online;
+    lastKnownDeviceHost = hostKey;
+    updateWindowTitle();
+    return online;
+  };
   let spinnerTimer: NodeJS.Timeout | null = null;
   let spinnerLabel = '';
   const spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -734,9 +801,18 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       : opts.useChatGptAuth
         ? 'account-default'
         : `${C.yellow}未配置 — 输入 /model 设置${C.reset}`;
-    const deviceLabel = dev.device
-      ? `${C.green}●${C.reset} ${dev.device.user}@${dev.device.host}${activeBoardLabel ? ` · ${activeBoardLabel}` : ''}`
-      : `${C.dim}○ 未连接 — 输入 /device 扫描或连接板卡${C.reset}`;
+    const devicePlain =
+      dev.device && deviceOnline
+        ? `● ${dev.device.user}@${dev.device.host}${activeBoardLabel ? ` · ${activeBoardLabel}` : ' (在线)'}`
+        : usbDiscoveryNotified
+          ? '○ 未连接 — 检测到 192.168.127.10，输入 /device 连接'
+          : '○ 未连接 — 输入 /device 连接板卡';
+    const deviceLabel =
+      dev.device && deviceOnline
+        ? `${C.green}●${C.reset} ${dev.device.user}@${dev.device.host}${activeBoardLabel ? ` · ${activeBoardLabel}` : ` ${C.green}(在线)${C.reset}`}`
+        : usbDiscoveryNotified
+          ? `${C.yellow}○${C.reset} ${C.dim}未连接 — 检测到 192.168.127.10，输入 /device 连接${C.reset}`
+          : `${C.dim}○ 未连接 — 输入 /device 连接板卡${C.reset}`;
 
     const width = 68;
     const hr = '─'.repeat(width);
@@ -758,22 +834,11 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         `${C.dim}Model :${C.reset} ${modelLabel}`,
       ),
     );
-    console.log(
-      boxLine(
-        `Device: ${dev.device ? `● ${dev.device.user}@${dev.device.host}${activeBoardLabel ? ` · ${activeBoardLabel}` : ''}` : '○ 未连接 — 输入 /device 扫描或连接板卡'}`,
-        `${C.dim}Device:${C.reset} ${deviceLabel}`,
-      ),
-    );
+    console.log(boxLine(`Device: ${devicePlain}`, `${C.dim}Device:${C.reset} ${deviceLabel}`));
     const permsText = formatPermissionMode(permissionMode);
     const permsPlain = `Perms : ● ${permsText}  (/permissions 切换)`;
     const permsStyled = `${C.dim}Perms :${C.reset} ${permissionMode === 'turbo' ? `${C.green}● ${permsText}${C.reset}` : `${C.yellow}● ${permsText}${C.reset}`}  ${C.dim}(/permissions 切换)${C.reset}`;
     console.log(boxLine(permsPlain, permsStyled));
-    console.log(
-      boxLine(
-        `Tools : 16 RDK MCP tools · rdk-board-diagnostics skill`,
-        `${C.dim}Tools :${C.reset} 16 RDK MCP tools · rdk-board-diagnostics skill`,
-      ),
-    );
     console.log(`${C.cyan}╰${hr}╯${C.reset}`);
     console.log(`${C.dim}输入 / 弹出命令提示 (/model /device /permissions /key /skills /doctor /new /help)${C.reset}\n`);
   };
@@ -919,10 +984,16 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   process.on('SIGINT', onSigInt);
 
   try {
-    if (output.isTTY) {
-      output.write('\x1b]0;Moss — RDK Robotics Agent\x07');
-    }
+    await refreshDeviceStatus(false);
     printBanner();
+
+    // Lightweight background watcher: detects board plug-in / unplug without disturbing typing
+    deviceWatchTimer = setInterval(() => {
+      if (!busy) {
+        void refreshDeviceStatus(true);
+      }
+    }, 5000);
+    deviceWatchTimer.unref();
 
     // First-time onboarding: if no model configured yet, offer instant /model setup right inside Moss!
     if (!opts.useChatGptAuth && !activeProfile && input.isTTY) {
@@ -937,6 +1008,10 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
 
     // Main REPL loop
     for (;;) {
+      if (pendingDeviceNotice) {
+        console.log(pendingDeviceNotice);
+        pendingDeviceNotice = null;
+      }
       const promptStr = `${C.bold}${C.cyan}moss${C.reset}${C.dim} ❯ ${C.reset}`;
       const rawLine = await readPromptWithSlashMenu(promptStr, history);
       if (rawLine === null) {
@@ -1044,13 +1119,23 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
                 dev.password,
                 dev.device.auth.privateKeyPath,
               );
+              deviceOnline = p.ok;
               activeBoardLabel = p.ok ? `${p.model || 'RDK'}${p.temp ? ` ${p.temp}` : ''}` : '';
+              lastKnownOnline = p.ok;
+              lastKnownDeviceHost = `${dev.device.user}@${dev.device.host}:${dev.device.port}`;
+              updateWindowTitle();
             } else {
+              deviceOnline = false;
               activeBoardLabel = '';
+              lastKnownOnline = false;
+              lastKnownDeviceHost = '';
+              updateWindowTitle();
             }
             console.log(`${C.dim}正在同步设备配置到 Moss 工具层...${C.reset}`);
             await bootEngine();
             printBanner();
+          } else {
+            await refreshDeviceStatus(false);
           }
           continue;
         }
@@ -1082,19 +1167,27 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         if (lower === '/doctor') {
           const assets = resolveReMossAssets();
           const dev = getActiveDeviceSummary();
+          const online = await refreshDeviceStatus(false);
           console.log(`\n${C.bold}${C.cyan}=== Moss 运行环境体检 ===${C.reset}`);
           console.log(`  ${engine.isRunning ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} Moss 引擎状态 : ${engine.isRunning ? '运行中 (JSON-RPC ready)' : '未启动'}`);
           console.log(`  ${fs.existsSync(assets.mcpEntry) ? `${C.green}✅${C.reset}` : `${C.red}❌${C.reset}`} RDK 设备 MCP  : ${assets.mcpEntry}`);
           console.log(`  ${fs.existsSync(assets.protocolFile) ? `${C.green}✅${C.reset}` : `${C.red}❌${C.reset}`} 全局运行协议  : ${assets.protocolFile}`);
           console.log(`  ${fs.existsSync(`${assets.skillsDir}/rdk-board-diagnostics/SKILL.md`) ? `${C.green}✅${C.reset}` : `${C.red}❌${C.reset}`} 本地诊断 Skill: rdk-board-diagnostics`);
           console.log(`  ${activeProfile ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} 当前大模型    : ${activeProfile ? `${activeProfile.model} (${activeProfile.name})` : '未配置 (运行 /model)'}`);
-          console.log(`  ${dev.device ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} 当前 RDK 设备 : ${dev.device ? formatDeviceMask(dev.device) : '未连接 (运行 /device)'}`);
+          console.log(
+            `  ${dev.device && online ? `${C.green}✅${C.reset}` : `${C.yellow}⚠${C.reset}`} 当前 RDK 设备 : ${
+              dev.device
+                ? `${online ? '在线' : '离线 / 未连接'} · ${formatDeviceMask(dev.device)}`
+                : '未连接 (运行 /device)'
+            }`,
+          );
           console.log(`  ${C.green}✅${C.reset} 执行权限模式  : ${formatPermissionMode(permissionMode)}\n`);
           continue;
         }
 
         if (lower === '/new' || lower === '/clear') {
           lastTokens = 0;
+          await refreshDeviceStatus(false);
           if (engine.isRunning) {
             await engine.newThread({
               model: activeProfile?.model,
@@ -1168,6 +1261,10 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
 
     return 0;
   } finally {
+    if (deviceWatchTimer) {
+      clearInterval(deviceWatchTimer);
+      deviceWatchTimer = null;
+    }
     stopSpinner();
     process.off('SIGINT', onSigInt);
     await engine.stop();

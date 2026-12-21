@@ -256,22 +256,46 @@ export async function testDeviceSsh(
   });
 }
 
-function probePort22(host: string, timeoutMs = 280): Promise<boolean> {
+/**
+ * Verify a real SSH server is listening by reading its protocol banner (`SSH-...`).
+ * Unlike a plain TCP connect check, this is immune to VPN / Clash / TUN fake-connect ACKs.
+ */
+export function probeDeviceReachable(
+  host: string,
+  port = 22,
+  timeoutMs = 500,
+): Promise<boolean> {
   return new Promise((resolve) => {
     const sock = new net.Socket();
     let done = false;
+    let banner = '';
     const finish = (ok: boolean) => {
       if (done) return;
       done = true;
+      clearTimeout(hardTimer);
       sock.destroy();
       resolve(ok);
     };
+    const hardTimer = setTimeout(() => finish(false), timeoutMs);
     sock.setTimeout(timeoutMs);
-    sock.once('connect', () => finish(true));
+    sock.on('data', (chunk: Buffer) => {
+      banner += chunk.toString('latin1');
+      if (banner.startsWith('SSH-')) {
+        finish(true);
+      } else if (banner.length >= 16) {
+        finish(false);
+      }
+    });
+    sock.once('end', () => finish(banner.startsWith('SSH-')));
+    sock.once('close', () => finish(banner.startsWith('SSH-')));
     sock.once('timeout', () => finish(false));
     sock.once('error', () => finish(false));
-    sock.connect(22, host);
+    sock.connect(port, host);
   });
+}
+
+function probePort22(host: string, timeoutMs = 450): Promise<boolean> {
+  return probeDeviceReachable(host, 22, timeoutMs);
 }
 
 export async function scanLanForSshDevices(explicitSubnet?: string): Promise<string[]> {

@@ -490,12 +490,14 @@ clean = re.sub(r"\\x1b\\[[0-9;?]*[ -/]*[@-~]", "", buf.decode("utf-8", errors="i
 print(clean)
 `;
       const out = execFileSync('python3', ['-c', pyScript, BIN], {
-        env: baseEnv,
+        env: { ...baseEnv, RE_MOSS_DEVICE_HOST: '127.0.0.1', RE_MOSS_DEVICE_PORT: '1' },
         encoding: 'utf8',
         timeout: 20_000,
       });
       assert.ok(out.includes('>_ MOSS'), `Missing MOSS banner:\n${out}`);
       assert.ok(out.includes('Turbo (全自动无打断)'), `Missing default Turbo permission in banner:\n${out}`);
+      assert.ok(!out.includes('Tools :'), `Banner should not display Tools line:\n${out}`);
+      assert.ok(out.includes('○ 未连接 — 输入 /device 连接板卡'), `Unreachable device should show clean minimal disconnected status:\n${out}`);
       assert.ok(out.includes('命令提示'), `Missing live / slash popup:\n${out}`);
       assert.ok(
         out.includes('/model') &&
@@ -511,7 +513,7 @@ print(clean)
       );
       assert.ok(out.includes('Moss 运行环境体检'), `Missing /doctor execution output:\n${out}`);
       assert.ok(!/openai|codex/i.test(out), `TUI leaked OpenAI/Codex branding:\n${out}`);
-      return 'MOSS banner, default Turbo mode, clean / popup (without /probe,/verbose,/tools), /doctor & 0 OpenAI/Codex verified';
+      return 'MOSS banner (no Tools line, live offline Device state), clean / popup, /doctor & 0 OpenAI/Codex verified';
     });
 
     await test('9. Scheme A ToolActivityPresenter collapses 9 inspection calls into 1 line & keeps mutations clean', async () => {
@@ -609,7 +611,30 @@ print(clean)
       assert.ok(messy && messy.extracted && messy.url === 'https://llm-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1');
       // Totally invalid URL returns null instead of throwing
       assert.equal(extractValidBaseUrl('not-a-url-at-all'), null);
-      return `default=[1] custom, dotted auto-name ${n1} validated, messy URL extracted`;
+
+      // Verify SSH banner probe: real SSH server -> true, silent TUN-like TCP accept -> false, closed -> false
+      const { probeDeviceReachable } = await import(path.join(CLI_ROOT, 'dist', 'device-store.js'));
+      const net = await import('node:net');
+      const sshServer = await new Promise((resolve) => {
+        const srv = net.createServer((sock) => sock.write('SSH-2.0-OpenSSH_9.6\r\n'));
+        srv.listen(0, '127.0.0.1', () => resolve(srv));
+      });
+      const tunBlackholeServer = await new Promise((resolve) => {
+        // Accepts TCP SYN/ACK like a Clash/VPN TUN interface but never sends an SSH banner
+        const srv = net.createServer((_sock) => {});
+        srv.listen(0, '127.0.0.1', () => resolve(srv));
+      });
+      try {
+        const sshPort = sshServer.address().port;
+        const tunPort = tunBlackholeServer.address().port;
+        assert.equal(await probeDeviceReachable('127.0.0.1', sshPort, 500), true, 'Real SSH banner must probe online');
+        assert.equal(await probeDeviceReachable('127.0.0.1', tunPort, 300), false, 'Silent TUN fake-connect must probe offline');
+        assert.equal(await probeDeviceReachable('127.0.0.1', 1, 250), false, 'Closed port must probe offline');
+      } finally {
+        sshServer.close();
+        tunBlackholeServer.close();
+      }
+      return `default=[1] custom, dotted auto-name ${n1}, SSH banner probe immune to TUN fake-connect`;
     });
   } finally {
     await chatServer.close();

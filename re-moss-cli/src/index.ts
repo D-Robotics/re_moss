@@ -5,6 +5,7 @@ import {
   formatDeviceMask,
   getActiveDeviceSummary,
   loadDevicesStore,
+  probeDeviceReachable,
   scanLanForSshDevices,
 } from './device-store.js';
 import { getPreset, isPresetId } from './presets.js';
@@ -38,7 +39,7 @@ import type {
 import { runModelKeyWizard, runModelWizard } from './wizard.js';
 
 function printHelp(): void {
-  console.log(`Moss (re-moss v0.2.6) — Standalone RDK Robotics CLI Agent
+  console.log(`Moss (re-moss v0.2.7) — Standalone RDK Robotics CLI Agent
 
 Usage:
   re-moss [options]                       Launch interactive Moss TUI (type / for /model, /device, /permissions, /key...)
@@ -347,7 +348,7 @@ async function handleModelCommand(argv: string[]): Promise<void> {
   throw new Error(`Unknown model subcommand: ${sub}`);
 }
 
-function handleDoctor(): void {
+async function handleDoctor(): Promise<void> {
   const assets = resolveReMossAssets();
   let ok = true;
   const check = (label: string, pass: boolean, detail: string) => {
@@ -387,10 +388,15 @@ function handleDoctor(): void {
   }
 
   const dev = getActiveDeviceSummary();
+  const devOnline = dev.device
+    ? await probeDeviceReachable(dev.device.host, dev.device.port, 500)
+    : false;
   check(
     'Active RDK device',
     true,
-    dev.device ? formatDeviceMask(dev.device) : 'none (configure interactively via /device inside Moss)',
+    dev.device
+      ? `${devOnline ? 'online' : 'offline'} · ${formatDeviceMask(dev.device)}`
+      : 'none (configure interactively via /device inside Moss)',
   );
 
   const settings = loadMossSettings();
@@ -445,7 +451,7 @@ async function main(): Promise<void> {
     return;
   }
   if (first === 'doctor') {
-    handleDoctor();
+    await handleDoctor();
     return;
   }
 

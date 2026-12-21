@@ -1,6 +1,6 @@
 {
   "name": "re-moss",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Moss — Standalone RDK robotics CLI agent with interactive / slash commands (/model, /device, /key, /probe), 16 verified zero-login RDK MCP tools, and board-agnostic diagnostics skill",
   "license": "Apache-2.0",
   "type": "module",
