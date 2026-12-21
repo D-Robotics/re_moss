@@ -26,11 +26,12 @@ import {
   type ToolDisplayMode,
 } from './settings.js';
 import { loadModelsStore, resolveActiveProfile, setDefaultProfile, upsertModelProfile } from './store.js';
+import { StreamMarkdownRenderer } from './markdown-stream.js';
 import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
 import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.7';
+const MOSS_VERSION = '0.2.8';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -699,7 +700,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   let deviceWatchTimer: NodeJS.Timeout | null = null;
   let lastTokens = 0;
   let busy = false;
-  let streamedAnyText = false;
+  const mdStream = new StreamMarkdownRenderer((chunk) => output.write(chunk));
 
   const updateWindowTitle = () => {
     if (!output.isTTY) return;
@@ -882,17 +883,12 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   engine.on('delta', (text: string) => {
     presenter.flushInspectBatch();
     stopSpinner();
-    if (!streamedAnyText) {
-      output.write(`\n${C.cyan}${C.bold}Moss ▸${C.reset} `);
-      streamedAnyText = true;
-    }
-    output.write(text);
+    mdStream.push(text);
   });
 
   engine.on('tool', (ev: ToolEvent) => {
-    if (streamedAnyText) {
-      output.write('\n');
-      streamedAnyText = false;
+    if (mdStream.hasEmitted) {
+      mdStream.finish();
     }
     presenter.handleEvent(ev);
   });
@@ -913,9 +909,8 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
 
     presenter.flushInspectBatch();
     stopSpinner();
-    if (streamedAnyText) {
-      output.write('\n');
-      streamedAnyText = false;
+    if (mdStream.hasEmitted) {
+      mdStream.finish();
     }
     console.log(`\n${C.yellow}${C.bold}⚠ Moss 请求操作确认 [${req.title}]${C.reset}`);
     console.log(`  ${req.detail}`);
@@ -956,9 +951,10 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
     presenter.flushInspectBatch();
     presenter.resetTurn();
     stopSpinner();
-    if (streamedAnyText) {
-      output.write('\n');
-      streamedAnyText = false;
+    if (mdStream.hasEmitted) {
+      mdStream.finish();
+    } else {
+      mdStream.reset();
     }
     if (info.error) {
       console.log(`${C.red}✖ ${info.error.replace(/codex/gi, 'Moss')}${C.reset}`);
@@ -1212,7 +1208,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
               ? `请对当前 RDK 设备执行只读探测：${rest.join(' ')}`
               : '请用只读探针查一下当前默认 RDK 设备的型号、固件、温度、BPU 占用、内存、磁盘、相机和 ROS 状态，给出简洁报告。';
           busy = true;
-          streamedAnyText = false;
+          mdStream.reset();
           presenter.resetTurn();
           startSpinner('Moss 正在探测板卡...');
           await new Promise<void>((res) => {
@@ -1244,7 +1240,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       }
 
       busy = true;
-      streamedAnyText = false;
+      mdStream.reset();
       presenter.resetTurn();
       startSpinner('Moss 正在思考...');
       await new Promise<void>((res) => {

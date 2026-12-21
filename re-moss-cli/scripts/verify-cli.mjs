@@ -584,10 +584,38 @@ print(clean)
       });
 
       assert.equal(lines.length, 3, `Expected exactly 3 clean lines total, got ${lines.length}:\n${lines.join('\n')}`);
-      assert.ok(lines[0].includes('已完成 9 步检查') && lines[0].includes('设备探测 3') && lines[0].includes('文档检索 3') && lines[0].includes('板端排查 3'), lines[0]);
-      assert.ok(lines[1].includes('写入文件') && lines[1].includes('/root/yolo11n_bpu/run.py') && !lines[1].includes('{'), lines[1]);
-      assert.ok(lines[2].includes('板端执行') && lines[2].includes('python3 /root/yolo11n_bpu/run.py') && !lines[2].includes('{'), lines[2]);
-      return `11 tool calls (26 old lines) -> 3 crisp lines (${lines[0].trim()})`;
+      assert.ok(lines[0].includes('⎿ 已完成 9 步检查') && lines[0].includes('设备探测 3') && lines[0].includes('文档检索 3') && lines[0].includes('板端排查 3'), lines[0]);
+      assert.ok(lines[1].includes('⎿ 写入文件') && lines[1].includes('/root/yolo11n_bpu/run.py') && !lines[1].includes('{'), lines[1]);
+      assert.ok(lines[2].includes('⎿ 板端执行') && lines[2].includes('python3 /root/yolo11n_bpu/run.py') && !lines[2].includes('{'), lines[2]);
+      return `11 tool calls (26 old lines) -> 3 crisp ⎿ lines (${lines[0].trim()})`;
+    });
+
+    await test('11. StreamMarkdownRenderer renders ● prefix + lightweight headings/bold/code without raw tokens', async () => {
+      const { StreamMarkdownRenderer } = await import(path.join(CLI_ROOT, 'dist', 'markdown-stream.js'));
+      let rawOut = '';
+      const md = new StreamMarkdownRenderer((s) => (rawOut += s));
+      // Simulate chunked streaming including split `**` and split `###`
+      const sample = [
+        '- **MIPI 相机服务**：`/usr/hobot/bin/cam-service` 正在运行\n\n',
+        '##',
+        '# ROS / TROS 环境\n',
+        '- 当前*',
+        '*没有运行中的 ROS 进程**\n',
+        '```bash\n',
+        'ls -la /opt/hobot/model\n',
+        '```\n',
+      ];
+      for (const chunk of sample) md.push(chunk);
+      md.finish();
+
+      const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
+      const plain = stripAnsi(rawOut);
+      assert.ok(plain.includes('● - MIPI 相机服务：/usr/hobot/bin/cam-service 正在运行'), plain);
+      assert.ok(plain.includes('  ROS / TROS 环境') && !plain.includes('###'), plain);
+      assert.ok(plain.includes('  - 当前没有运行中的 ROS 进程') && !plain.includes('**'), plain);
+      assert.ok(plain.includes('  ┌─ bash') && plain.includes('  │ ls -la /opt/hobot/model') && plain.includes('  └─'), plain);
+      assert.ok(!plain.includes('`'), `Raw backtick leaked:\n${plain}`);
+      return '● alignment, headings, bold, inline code & fenced blocks verified across split chunks';
     });
 
     await test('10. Chinese /model wizard presets, auto naming & messy URL extraction never crash', async () => {

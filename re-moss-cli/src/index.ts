@@ -39,7 +39,7 @@ import type {
 import { runModelKeyWizard, runModelWizard } from './wizard.js';
 
 function printHelp(): void {
-  console.log(`Moss (re-moss v0.2.7) — Standalone RDK Robotics CLI Agent
+  console.log(`Moss (re-moss v0.2.8) — Standalone RDK Robotics CLI Agent
 
 Usage:
   re-moss [options]                       Launch interactive Moss TUI (type / for /model, /device, /permissions, /key...)

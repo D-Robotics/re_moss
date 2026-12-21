@@ -86,9 +86,9 @@ function isReadOnlyShellCommand(raw: string): boolean {
   const cmd = raw.trim();
   if (!cmd) return true;
 
-  // Strip safe stderr redirects like 2>/dev/null or 2>&1 before checking for output redirection
+  // Strip safe stderr/stdout-to-null redirects before checking for output redirection
   const withoutSafeRedirects = cmd
-    .replace(/\b2\s*>\s*\/dev\/null\b/g, '')
+    .replace(/\b[12]?\s*>\s*\/dev\/null\b/g, '')
     .replace(/\b2\s*>&\s*1\b/g, '');
 
   if (/[<>]/.test(withoutSafeRedirects)) return false;
@@ -375,10 +375,10 @@ export class ToolActivityPresenter {
     if (b.count === 1 && b.firstSummary) {
       const s = b.firstSummary;
       const targetPart = s.target
-        ? ` ${truncateVisual(s.target, Math.max(16, this.cols() - 28))}`
+        ? `  ${truncateVisual(s.target, Math.max(16, this.cols() - 28))}`
         : '';
       this.hooks.onPrintLine(
-        `  ${C.cyan}▸${C.reset} ${C.dim}${s.label}${targetPart}  ${dur}${C.reset}`,
+        `  ${C.dim}⎿ ${s.label}${targetPart}  ${dur}${C.reset}`,
       );
       return;
     }
@@ -386,7 +386,7 @@ export class ToolActivityPresenter {
     const parts = Array.from(b.buckets.entries()).map(([k, v]) => `${k} ${v}`);
     const breakdown = truncateVisual(parts.join(' · '), Math.max(20, this.cols() - 32));
     this.hooks.onPrintLine(
-      `  ${C.cyan}▸${C.reset} ${C.dim}已完成 ${b.count} 步检查（${breakdown}）  ${dur}${C.reset}`,
+      `  ${C.dim}⎿ 已完成 ${b.count} 步检查（${breakdown}）  ${dur}${C.reset}`,
     );
   }
 
@@ -428,7 +428,7 @@ export class ToolActivityPresenter {
         ? `${summary.target ? `${summary.target} · ` : ''}${ev.outputSnippet}`
         : summary.target;
       this.hooks.onPrintLine(
-        this.formatActionLine(`${C.red}✗${C.reset}`, `${summary.label}失败`, errDetail, durationMs, true),
+        this.formatActionLine(`${C.red}⎿${C.reset}`, `${summary.label}失败`, errDetail, durationMs, true),
       );
       this.hooks.onSpinnerText('Moss 正在处理异常...');
       return;
@@ -438,7 +438,7 @@ export class ToolActivityPresenter {
     if (this.mode === 'verbose') {
       const label = tracked?.rawName || ev.name;
       this.hooks.onPrintLine(
-        this.formatActionLine(`${C.green}✓${C.reset}`, label, summary.target || summary.label, durationMs),
+        this.formatActionLine(`${C.green}⎿${C.reset}`, label, summary.target || summary.label, durationMs),
       );
       this.hooks.onSpinnerText('Moss 正在思考...');
       return;
@@ -461,10 +461,10 @@ export class ToolActivityPresenter {
       return;
     }
 
-    // Real action (write / sync / deploy / connect / process) -> 1 clean line
+    // Real action (write / sync / deploy / connect / process) -> 1 clean hanging line
     this.flushInspectBatch();
     this.hooks.onPrintLine(
-      this.formatActionLine(`${C.green}✓${C.reset}`, summary.label, summary.target, durationMs),
+      this.formatActionLine(`${C.green}⎿${C.reset}`, summary.label, summary.target, durationMs),
     );
     this.hooks.onSpinnerText('Moss 正在继续...');
   }
