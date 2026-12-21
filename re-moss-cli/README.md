@@ -15,7 +15,7 @@ Standalone CLI agent for D-Robotics RDK boards (X3 / X5 / Ultra / S100 / S600) a
 Requires **Node.js >= 22**.
 
 ```bash
-npm install -g https://github.com/D-Robotics/re_moss/releases/download/v0.2.8/re-moss-0.2.8.tgz
+npm install -g https://github.com/D-Robotics/re_moss/releases/download/v0.2.9/re-moss-0.2.9.tgz
 ```
 
 ## Quick Start

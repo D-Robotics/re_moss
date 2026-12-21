@@ -34,18 +34,28 @@ export function extractValidBaseUrl(raw: string): { url: string; extracted: bool
 }
 
 /**
+ * Single-question line reader that closes its readline interface immediately,
+ * ensuring zero lingering stdin listeners before raw-mode masked secret prompts.
+ */
+export async function askLine(promptText: string): Promise<string> {
+  const rl = readline.createInterface({ input, output });
+  try {
+    return await rl.question(promptText);
+  } finally {
+    rl.close();
+  }
+}
+
+/**
  * Masked secret reader. Returns `null` if the user cancels with Ctrl+C
- * (never terminates the parent Moss TUI process).
+ * (never terminates the parent Moss TUI process, and never echoes plaintext).
  */
 export async function readSecretMasked(promptText: string): Promise<string | null> {
   if (!input.isTTY) {
-    const rl = readline.createInterface({ input, output });
     try {
-      return (await rl.question(promptText)).trim();
+      return (await askLine(promptText)).trim();
     } catch {
       return null;
-    } finally {
-      rl.close();
     }
   }
 
@@ -57,44 +67,55 @@ export async function readSecretMasked(promptText: string): Promise<string | nul
     let value = '';
 
     const finish = (res: string | null) => {
+      input.off('data', onData);
       input.setRawMode(Boolean(wasRaw));
       input.pause();
-      input.off('data', onData);
       output.write('\n');
       resolve(res);
     };
 
     const onData = (buf: Buffer) => {
-      const ch = buf.toString('utf8');
-      if (ch === '\r' || ch === '\n') {
-        finish(value.trim());
-        return;
-      }
-      if (ch === '\u0003') {
+      const str = buf.toString('utf8');
+      if (str.includes('\u0003')) {
         finish(null);
         return;
       }
-      if (ch === '\u007f' || ch === '\b') {
-        if (value.length > 0) {
-          value = value.slice(0, -1);
-          output.write('\b \b');
-        }
+
+      // Ignore escape sequences (arrow keys, etc.)
+      if (str.startsWith('\x1b')) {
         return;
       }
-      value += ch;
-      output.write('*'.repeat(ch.length));
+
+      let submit = false;
+      for (const ch of str) {
+        if (ch === '\r' || ch === '\n') {
+          submit = true;
+          break;
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          if (value.length > 0) {
+            value = value.slice(0, -1);
+            output.write('\b \b');
+          }
+          continue;
+        }
+        if (ch < ' ') continue;
+        value += ch;
+        output.write('•');
+      }
+
+      if (submit) {
+        finish(value.trim());
+      }
     };
 
     input.on('data', onData);
   });
 }
 
-async function askOptionalNumber(
-  rl: readline.Interface,
-  promptText: string,
-): Promise<number | undefined> {
+async function askOptionalNumber(promptText: string): Promise<number | undefined> {
   for (;;) {
-    const raw = (await rl.question(promptText)).trim();
+    const raw = (await askLine(promptText)).trim();
     if (!raw) return undefined;
     const n = Number(raw);
     if (Number.isFinite(n)) return n;
@@ -145,7 +166,6 @@ export function suggestProfileName(presetId: string, baseUrl: string, model: str
 }
 
 async function pickModelInteractive(
-  rl: readline.Interface,
   baseUrl: string,
   apiKey: string | undefined,
   defaultModel: string,
@@ -159,7 +179,7 @@ async function pickModelInteractive(
       const prompt = defaultModel
         ? `模型 ID（默认 "${defaultModel}"，输入 0 取消）：`
         : '模型 ID（必填，输入 0 取消）：';
-      const ans = (await rl.question(prompt)).trim();
+      const ans = (await askLine(prompt)).trim();
       if (ans === '0') return null;
       const chosen = ans || defaultModel;
       if (chosen) return chosen;
@@ -180,7 +200,7 @@ async function pickModelInteractive(
     }
 
     const hint = defaultModel && list.includes(defaultModel) ? `默认 ${defaultModel}` : `默认 1`;
-    const ans = (await rl.question(`选择编号 / 输入关键词筛选 / 或直接填模型 ID（${hint}，0 取消）：`)).trim();
+    const ans = (await askLine(`选择编号 / 输入关键词筛选 / 或直接填模型 ID（${hint}，0 取消）：`)).trim();
 
     if (ans === '0') return null;
 
@@ -217,7 +237,6 @@ async function pickModelInteractive(
 }
 
 export async function runModelWizard(): Promise<ModelProfile | null> {
-  const rl = readline.createInterface({ input, output });
   try {
     console.log('\n=== Moss 模型配置向导 ===\n');
     console.log('请选择模型服务商（也可直接粘贴 Base URL）：');
@@ -231,7 +250,7 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
     // Step 1: Select preset (or paste Base URL directly) — retry cleanly on invalid input
     for (;;) {
       const pickRaw =
-        (await rl.question('\n选择 [1-8] 或直接粘贴 Base URL（默认 1=自定义网关，0 取消）：')).trim() || '1';
+        (await askLine('\n选择 [1-8] 或直接粘贴 Base URL（默认 1=自定义网关，0 取消）：')).trim() || '1';
       if (pickRaw === '0' || pickRaw.toLowerCase() === 'q') {
         console.log('已取消配置，返回 Moss 对话。');
         return null;
@@ -261,7 +280,7 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
       const urlPrompt = preset.defaultBaseUrl
         ? `Base URL（默认 ${preset.defaultBaseUrl}，输入 0 取消）：`
         : 'Base URL（如 https://your-gateway/v1，输入 0 取消）：';
-      const raw = (await rl.question(urlPrompt)).trim();
+      const raw = (await askLine(urlPrompt)).trim();
       if (raw === '0' || raw.toLowerCase() === 'q') {
         console.log('已取消配置，返回 Moss 对话。');
         return null;
@@ -278,17 +297,15 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
       console.log('⚠️  Base URL 格式无效（需要以 http:// 或 https:// 开头），请重新输入（输入 0 取消）。');
     }
 
-    // Step 3: API Key
+    // Step 3: API Key (zero active readline interfaces -> zero plaintext echo!)
     let auth: AuthReference = { mode: 'none' };
     let apiKeyForProbe: string | undefined;
     let pendingSecretValue: string | undefined;
 
     if (preset.requiresKey) {
-      rl.pause();
       const rawKey = await readSecretMasked(
         'API Key（掩码隐藏；留空=免 Key，填 env:变量名 引用环境变量，Ctrl+C 取消）：',
       );
-      rl.resume();
 
       if (rawKey === null) {
         console.log('已取消配置，返回 Moss 对话。');
@@ -311,7 +328,7 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
     }
 
     // Step 4: Model ID
-    const model = await pickModelInteractive(rl, baseUrl, apiKeyForProbe, preset.defaultModel);
+    const model = await pickModelInteractive(baseUrl, apiKeyForProbe, preset.defaultModel);
     if (!model) {
       console.log('已取消配置，返回 Moss 对话。');
       return null;
@@ -324,7 +341,7 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
 
     for (;;) {
       const nameIn = (
-        await rl.question(
+        await askLine(
           `\n配置备注名（直接回车使用 "${autoName}"，输入 adv 可调高级参数，0 取消）：`,
         )
       ).trim();
@@ -346,7 +363,7 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
         profileName = validateProfileName(nameIn);
         break;
       } catch {
-        console.log('⚠️  备注名只能包含字母、数字、点、下划线或短横线（1-40 字符），请重新输入或直接回车。');
+        console.log('⚠️  备注名只能包含字母、数字、点、下划线或短横线（1-48 字符），请重新输入或直接回车。');
       }
     }
 
@@ -363,25 +380,25 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
 
     if (wantAdvanced) {
       const protoIn = (
-        await rl.question(`接口协议 [auto|responses|chat_completions]（默认 "${protocol}"）：`)
+        await askLine(`接口协议 [auto|responses|chat_completions]（默认 "${protocol}"）：`)
       ).trim();
       if (protoIn === 'auto' || protoIn === 'responses' || protoIn === 'chat_completions') {
         protocol = protoIn;
       }
 
-      const reIn = (await rl.question('推理强度 [low|medium|high]（留空默认）：'))
+      const reIn = (await askLine('推理强度 [low|medium|high]（留空默认）：'))
         .trim()
         .toLowerCase();
       if (reIn === 'low' || reIn === 'medium' || reIn === 'high') {
         reasoningEffort = reIn;
       }
 
-      temperature = await askOptionalNumber(rl, 'Temperature（如 0.2，留空默认）：');
-      maxOutputTokens = await askOptionalNumber(rl, '最大输出 Token（如 8192，留空默认）：');
-      contextWindow = await askOptionalNumber(rl, '上下文窗口 Token（如 128000，留空默认）：');
+      temperature = await askOptionalNumber('Temperature（如 0.2，留空默认）：');
+      maxOutputTokens = await askOptionalNumber('最大输出 Token（如 8192，留空默认）：');
+      contextWindow = await askOptionalNumber('上下文窗口 Token（如 128000，留空默认）：');
 
       const headerRaw = (
-        await rl.question('附加 HTTP 请求头 Key=Value,Key2=Value2（留空无）：')
+        await askLine('附加 HTTP 请求头 Key=Value,Key2=Value2（留空无）：')
       ).trim();
       if (headerRaw) {
         httpHeaders = {};
@@ -422,7 +439,7 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
     } else {
       console.log(`❌ 探活失败 (${res.latencyMs}ms)：${res.message}`);
       for (const w of res.warnings) console.log(`⚠️  ${w}`);
-      const forceSave = (await rl.question('探活未通过，仍要强行保存吗？[y/N]：'))
+      const forceSave = (await askLine('探活未通过，仍要强行保存吗？[y/N]：'))
         .trim()
         .toLowerCase();
       if (forceSave !== 'y' && forceSave !== 'yes') {
@@ -447,18 +464,13 @@ export async function runModelWizard(): Promise<ModelProfile | null> {
     }
     console.log(`\n⚠️  配置未完成：${err instanceof Error ? err.message : String(err)}（已返回 Moss 对话）`);
     return null;
-  } finally {
-    rl.close();
   }
 }
 
 export async function runModelKeyWizard(profile: ModelProfile): Promise<ModelProfile | null> {
-  const rl = readline.createInterface({ input, output });
   try {
     console.log(`\n=== Moss 更换 API Key："${profile.name}" (${profile.model}) ===\n`);
-    rl.pause();
     const newKey = await readSecretMasked('新 API Key（掩码隐藏，Ctrl+C 取消）：');
-    rl.resume();
     if (!newKey) {
       console.log('已取消更换，原 Key 保持不变。');
       return null;
@@ -482,7 +494,7 @@ export async function runModelKeyWizard(profile: ModelProfile): Promise<ModelPro
       for (const w of res.warnings) console.log(`⚠️  提示：${w}`);
     } else {
       console.log(`❌ 探活失败 (${res.latencyMs}ms)：${res.message}`);
-      const force = (await rl.question('新 Key 验证失败，仍要覆盖旧 Key 吗？[y/N]：'))
+      const force = (await askLine('新 Key 验证失败，仍要覆盖旧 Key 吗？[y/N]：'))
         .trim()
         .toLowerCase();
       if (force !== 'y' && force !== 'yes') {
@@ -498,7 +510,5 @@ export async function runModelKeyWizard(profile: ModelProfile): Promise<ModelPro
   } catch {
     console.log('\n已取消更换，返回 Moss 对话。');
     return null;
-  } finally {
-    rl.close();
   }
 }

@@ -618,6 +618,57 @@ print(clean)
       return '● alignment, headings, bold, inline code & fenced blocks verified across split chunks';
     });
 
+    await test('12. Masked password/API-key prompt in real PTY never leaks plaintext after askLine()', async () => {
+      const wizardUrl = path.join(CLI_ROOT, 'dist', 'wizard.js');
+      const pyScript = `
+import os, pty, select, subprocess, time, sys
+master, slave = pty.openpty()
+node_code = f"""
+import {{ askLine, readSecretMasked }} from {sys.argv[1]!r};
+const u = await askLine('User: ');
+const p = await readSecretMasked('Pass: ');
+console.log('RESULT_LEN=' + (p ? p.length : -1) + ' MATCH=' + (p === 'TopSecret99'));
+"""
+proc = subprocess.Popen(
+    ["node", "--input-type=module", "-e", node_code],
+    stdin=slave, stdout=slave, stderr=slave,
+    env={**os.environ, "TERM": "xterm-256color"},
+    close_fds=True,
+)
+os.close(slave)
+buf = bytearray()
+def drain(sec):
+    end = time.time() + sec
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                c = os.read(master, 4096)
+                if not c: break
+                buf.extend(c)
+            except OSError:
+                break
+drain(0.5)
+os.write(master, b"root\\r")
+drain(0.3)
+for ch in b"TopSecret99\\r":
+    os.write(master, bytes([ch]))
+    time.sleep(0.02)
+drain(0.5)
+proc.wait(timeout=4)
+os.close(master)
+print(buf.decode("utf-8", errors="ignore"))
+`;
+      const out = execFileSync('python3', ['-c', pyScript, wizardUrl], {
+        encoding: 'utf8',
+        timeout: 10_000,
+      });
+      assert.ok(out.includes('RESULT_LEN=11 MATCH=true'), `Masked secret value mismatch:\n${out}`);
+      assert.ok(out.includes('•••••••••••'), `Expected 11 masked dots:\n${out}`);
+      assert.ok(!out.includes('TopSecret99'), `Plaintext password leaked to PTY!\n${out}`);
+      return 'real PTY verified: 0 plaintext chars leaked, only ••••••••••• rendered';
+    });
+
     await test('10. Chinese /model wizard presets, auto naming & messy URL extraction never crash', async () => {
       const { MODEL_PRESETS } = await import(path.join(CLI_ROOT, 'dist', 'presets.js'));
       const { extractValidBaseUrl, suggestProfileName } = await import(path.join(CLI_ROOT, 'dist', 'wizard.js'));

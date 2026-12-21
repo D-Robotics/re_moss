@@ -29,9 +29,9 @@ import { loadModelsStore, resolveActiveProfile, setDefaultProfile, upsertModelPr
 import { StreamMarkdownRenderer } from './markdown-stream.js';
 import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
-import { readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
+import { askLine, readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.8';
+const MOSS_VERSION = '0.2.9';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -383,173 +383,166 @@ async function readPromptWithSlashMenu(
 }
 
 async function runDeviceInteractiveMenu(): Promise<boolean> {
-  const rl = readline.createInterface({ input, output });
-  try {
-    const store = loadDevicesStore();
-    const active = getActiveDeviceSummary();
+  const store = loadDevicesStore();
+  const active = getActiveDeviceSummary();
 
-    console.log(`\n${C.bold}${C.cyan}=== Moss 设备管理 (/device) ===${C.reset}`);
-    if (store.devices.length > 0) {
-      const states = await Promise.all(
-        store.devices.map((d) => probeDeviceReachable(d.host, d.port, 400)),
+  console.log(`\n${C.bold}${C.cyan}=== Moss 设备管理 (/device) ===${C.reset}`);
+  if (store.devices.length > 0) {
+    const states = await Promise.all(
+      store.devices.map((d) => probeDeviceReachable(d.host, d.port, 400)),
+    );
+    console.log('已保存的 RDK / Linux 设备：');
+    store.devices.forEach((d, i) => {
+      const mark = store.defaultDeviceId === d.deviceId ? `${C.green}*${C.reset}` : ' ';
+      const statusBadge = states[i]
+        ? `${C.green}● 在线${C.reset}`
+        : `${C.dim}○ 离线${C.reset}`;
+      console.log(
+        `  ${mark} [${i + 1}] ${statusBadge} ${d.deviceId.padEnd(16)} ${formatDeviceMask(d)}`,
       );
-      console.log('已保存的 RDK / Linux 设备：');
-      store.devices.forEach((d, i) => {
-        const mark = store.defaultDeviceId === d.deviceId ? `${C.green}*${C.reset}` : ' ';
-        const statusBadge = states[i]
-          ? `${C.green}● 在线${C.reset}`
-          : `${C.dim}○ 离线${C.reset}`;
-        console.log(
-          `  ${mark} [${i + 1}] ${statusBadge} ${d.deviceId.padEnd(16)} ${formatDeviceMask(d)}`,
-        );
-      });
-    } else if (active.device) {
-      const online = await probeDeviceReachable(active.device.host, active.device.port, 400);
-      const badge = online ? `${C.green}● 在线${C.reset}` : `${C.dim}○ 离线${C.reset}`;
-      console.log(`当前来自环境变量：${badge} ${formatDeviceMask(active.device)}`);
-    } else {
-      console.log(`${C.dim}尚未连接任何板卡（无需手动 export，直接在此添加即可）。${C.reset}`);
-    }
+    });
+  } else if (active.device) {
+    const online = await probeDeviceReachable(active.device.host, active.device.port, 400);
+    const badge = online ? `${C.green}● 在线${C.reset}` : `${C.dim}○ 离线${C.reset}`;
+    console.log(`当前来自环境变量：${badge} ${formatDeviceMask(active.device)}`);
+  } else {
+    console.log(`${C.dim}尚未连接任何板卡（无需手动 export，直接在此添加即可）。${C.reset}`);
+  }
 
-    console.log('\n请选择操作：');
-    console.log('  [1] 添加并连接新设备（填 IP / 用户名 / 掩码密码 + 实时 SSH 验证）');
-    console.log('  [2] 扫描局域网 RDK 设备（/24 SSH 22 端口扫描）');
-    if (store.devices.length > 1) console.log('  [3] 切换默认设备');
-    if (store.devices.length > 0) console.log('  [4] 测试当前设备连通性');
-    if (store.devices.length > 0) console.log('  [5] 删除已保存设备');
-    console.log('  [0] 返回对话');
+  console.log('\n请选择操作：');
+  console.log('  [1] 添加并连接新设备（填 IP / 用户名 / 掩码密码 + 实时 SSH 验证）');
+  console.log('  [2] 扫描局域网 RDK 设备（/24 SSH 22 端口扫描）');
+  if (store.devices.length > 1) console.log('  [3] 切换默认设备');
+  if (store.devices.length > 0) console.log('  [4] 测试当前设备连通性');
+  if (store.devices.length > 0) console.log('  [5] 删除已保存设备');
+  console.log('  [0] 返回对话');
 
-    const choice = (await rl.question('\n选择 [0-5] (默认 1): ')).trim() || '1';
-    if (choice === '0') return false;
+  const choice = (await askLine('\n选择 [0-5] (默认 1): ')).trim() || '1';
+  if (choice === '0') return false;
 
-    let prefilledHost = '';
-    if (choice === '2') {
-      const subnetIn = (await rl.question('扫描网段（留空自动探测本机网段 + 192.168.127）: ')).trim();
-      process.stdout.write(`${C.dim}正在扫描局域网 SSH 设备...${C.reset}`);
-      const ips = await scanLanForSshDevices(subnetIn || undefined);
-      console.log(` 发现 ${ips.length} 台。`);
-      if (ips.length === 0) {
-        console.log(`${C.yellow}未发现开放 22 端口的设备，请确认板卡供电与网线/USB 网络连接。${C.reset}`);
-        return false;
-      }
-      ips.forEach((ip, idx) => console.log(`  [${idx + 1}] ${ip}`));
-      const pick = (await rl.question(`选择要连接的设备序号 [1-${ips.length}] (留空返回): `)).trim();
-      if (!pick) return false;
-      const pIdx = Number(pick) - 1;
-      if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx >= ips.length) {
-        console.log(`${C.red}无效序号。${C.reset}`);
-        return false;
-      }
-      prefilledHost = ips[pIdx];
-    }
-
-    if (choice === '1' || prefilledHost) {
-      const host =
-        prefilledHost ||
-        (await rl.question('设备 IP 或主机名 (例如 192.168.127.10): ')).trim();
-      if (!host) {
-        console.log(`${C.yellow}未输入 IP，已取消。${C.reset}`);
-        return false;
-      }
-      const defaultId = `rdk-${host.replace(/[^a-zA-Z0-9]+/g, '-')}`;
-      const deviceId = (await rl.question(`设备别名 (默认 "${defaultId}"): `)).trim() || defaultId;
-      const user = (await rl.question('SSH 用户名 (默认 "root"): ')).trim() || 'root';
-      const portRaw = (await rl.question('SSH 端口 (默认 22): ')).trim() || '22';
-      const port = Number(portRaw) || 22;
-
-      console.log('认证方式：[1] 密码（掩码输入，安全存入 0600 密钥库）  [2] SSH 私钥路径');
-      const authMode = (await rl.question('选择 [1-2] (默认 1): ')).trim() || '1';
-
-      let password: string | undefined;
-      let privateKeyPath: string | undefined;
-      if (authMode === '2') {
-        privateKeyPath = (await rl.question('私钥文件路径 (例如 ~/.ssh/id_ed25519): ')).trim();
-      } else {
-        rl.pause();
-        const pw = await readSecretMasked('SSH 密码（掩码隐藏，Ctrl+C 取消）：');
-        rl.resume();
-        if (pw === null) {
-          console.log(`${C.yellow}已取消设备添加，返回 Moss 对话。${C.reset}`);
-          return false;
-        }
-        password = pw;
-      }
-
-      process.stdout.write(`${C.dim}正在通过 SSH 验证 ${user}@${host}:${port}...${C.reset}`);
-      const probe = await testDeviceSsh(host, port, user, password, privateKeyPath);
-      if (probe.ok) {
-        console.log(
-          `\n${C.green}✅ 连接成功！${C.reset} 板型: ${probe.model} | 固件: ${probe.firmware ?? 'N/A'}${probe.temp ? ` | CPU 温度: ${probe.temp}` : ''}`,
-        );
-      } else {
-        console.log(`\n${C.red}❌ SSH 验证失败：${probe.error}${C.reset}`);
-        const force = (await rl.question('仍要保存该设备配置吗？[y/N]: ')).trim().toLowerCase();
-        if (force !== 'y' && force !== 'yes') return false;
-      }
-
-      const saved: SavedDevice = {
-        deviceId,
-        host,
-        port,
-        user,
-        kind: probe.model && /rdk|horizon|d-robotics/i.test(probe.model) ? 'rdk' : 'rdk',
-        auth:
-          authMode === '2'
-            ? { method: 'private-key', privateKeyPath }
-            : { method: 'password', passwordEnv: normalizeDeviceSecretKey(deviceId) },
-      };
-      upsertSavedDevice(saved, password, true);
-      console.log(`${C.green}✅ 已保存设备 "${deviceId}" 并设为默认（密码已加密权限落盘至 ~/.re_moss/secrets.env）。${C.reset}`);
-      return true;
-    }
-
-    if (choice === '3' && store.devices.length > 0) {
-      const pick = (await rl.question(`输入要切换的序号 [1-${store.devices.length}] 或设备别名: `)).trim();
-      const idx = Number(pick) - 1;
-      const targetId =
-        Number.isInteger(idx) && idx >= 0 && idx < store.devices.length
-          ? store.devices[idx].deviceId
-          : pick;
-      const switched = switchSavedDevice(targetId);
-      console.log(`${C.green}✅ 已切换默认设备为 "${switched.deviceId}" (${switched.user}@${switched.host})。${C.reset}`);
-      return true;
-    }
-
-    if (choice === '4' && active.device) {
-      process.stdout.write(`${C.dim}正在测试 ${active.device.user}@${active.device.host}...${C.reset}`);
-      const res = await testDeviceSsh(
-        active.device.host,
-        active.device.port,
-        active.device.user,
-        active.password,
-        active.device.auth.privateKeyPath,
-      );
-      if (res.ok) {
-        console.log(
-          `\n${C.green}✅ 在线正常！${C.reset} ${res.model} | 固件 ${res.firmware ?? 'N/A'}${res.temp ? ` | CPU ${res.temp}` : ''}`,
-        );
-      } else {
-        console.log(`\n${C.red}❌ 连接失败：${res.error}${C.reset}`);
-      }
+  let prefilledHost = '';
+  if (choice === '2') {
+    const subnetIn = (await askLine('扫描网段（留空自动探测本机网段 + 192.168.127）: ')).trim();
+    process.stdout.write(`${C.dim}正在扫描局域网 SSH 设备...${C.reset}`);
+    const ips = await scanLanForSshDevices(subnetIn || undefined);
+    console.log(` 发现 ${ips.length} 台。`);
+    if (ips.length === 0) {
+      console.log(`${C.yellow}未发现开放 22 端口的设备，请确认板卡供电与网线/USB 网络连接。${C.reset}`);
       return false;
     }
+    ips.forEach((ip, idx) => console.log(`  [${idx + 1}] ${ip}`));
+    const pick = (await askLine(`选择要连接的设备序号 [1-${ips.length}] (留空返回): `)).trim();
+    if (!pick) return false;
+    const pIdx = Number(pick) - 1;
+    if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx >= ips.length) {
+      console.log(`${C.red}无效序号。${C.reset}`);
+      return false;
+    }
+    prefilledHost = ips[pIdx];
+  }
 
-    if (choice === '5' && store.devices.length > 0) {
-      const pick = (await rl.question(`输入要删除的序号 [1-${store.devices.length}] 或设备别名: `)).trim();
-      const idx = Number(pick) - 1;
-      const targetId =
-        Number.isInteger(idx) && idx >= 0 && idx < store.devices.length
-          ? store.devices[idx].deviceId
-          : pick;
-      removeSavedDevice(targetId);
-      console.log(`${C.green}✅ 已删除设备 "${targetId}" 及其本地密码。${C.reset}`);
-      return true;
+  if (choice === '1' || prefilledHost) {
+    const host =
+      prefilledHost ||
+      (await askLine('设备 IP 或主机名 (例如 192.168.127.10): ')).trim();
+    if (!host) {
+      console.log(`${C.yellow}未输入 IP，已取消。${C.reset}`);
+      return false;
+    }
+    const defaultId = `rdk-${host.replace(/[^a-zA-Z0-9]+/g, '-')}`;
+    const deviceId = (await askLine(`设备别名 (默认 "${defaultId}"): `)).trim() || defaultId;
+    const user = (await askLine('SSH 用户名 (默认 "root"): ')).trim() || 'root';
+    const portRaw = (await askLine('SSH 端口 (默认 22): ')).trim() || '22';
+    const port = Number(portRaw) || 22;
+
+    console.log('认证方式：[1] 密码（掩码输入，安全存入 0600 密钥库）  [2] SSH 私钥路径');
+    const authMode = (await askLine('选择 [1-2] (默认 1): ')).trim() || '1';
+
+    let password: string | undefined;
+    let privateKeyPath: string | undefined;
+    if (authMode === '2') {
+      privateKeyPath = (await askLine('私钥文件路径 (例如 ~/.ssh/id_ed25519): ')).trim();
+    } else {
+      const pw = await readSecretMasked('SSH 密码（掩码隐藏，Ctrl+C 取消）：');
+      if (pw === null) {
+        console.log(`${C.yellow}已取消设备添加，返回 Moss 对话。${C.reset}`);
+        return false;
+      }
+      password = pw;
     }
 
-    return false;
-  } finally {
-    rl.close();
+    process.stdout.write(`${C.dim}正在通过 SSH 验证 ${user}@${host}:${port}...${C.reset}`);
+    const probe = await testDeviceSsh(host, port, user, password, privateKeyPath);
+    if (probe.ok) {
+      console.log(
+        `\n${C.green}✅ 连接成功！${C.reset} 板型: ${probe.model} | 固件: ${probe.firmware ?? 'N/A'}${probe.temp ? ` | CPU 温度: ${probe.temp}` : ''}`,
+      );
+    } else {
+      console.log(`\n${C.red}❌ SSH 验证失败：${probe.error}${C.reset}`);
+      const force = (await askLine('仍要保存该设备配置吗？[y/N]: ')).trim().toLowerCase();
+      if (force !== 'y' && force !== 'yes') return false;
+    }
+
+    const saved: SavedDevice = {
+      deviceId,
+      host,
+      port,
+      user,
+      kind: probe.model && /rdk|horizon|d-robotics/i.test(probe.model) ? 'rdk' : 'rdk',
+      auth:
+        authMode === '2'
+          ? { method: 'private-key', privateKeyPath }
+          : { method: 'password', passwordEnv: normalizeDeviceSecretKey(deviceId) },
+    };
+    upsertSavedDevice(saved, password, true);
+    console.log(`${C.green}✅ 已保存设备 "${deviceId}" 并设为默认（密码已加密权限落盘至 ~/.re_moss/secrets.env）。${C.reset}`);
+    return true;
   }
+
+  if (choice === '3' && store.devices.length > 0) {
+    const pick = (await askLine(`输入要切换的序号 [1-${store.devices.length}] 或设备别名: `)).trim();
+    const idx = Number(pick) - 1;
+    const targetId =
+      Number.isInteger(idx) && idx >= 0 && idx < store.devices.length
+        ? store.devices[idx].deviceId
+        : pick;
+    const switched = switchSavedDevice(targetId);
+    console.log(`${C.green}✅ 已切换默认设备为 "${switched.deviceId}" (${switched.user}@${switched.host})。${C.reset}`);
+    return true;
+  }
+
+  if (choice === '4' && active.device) {
+    process.stdout.write(`${C.dim}正在测试 ${active.device.user}@${active.device.host}...${C.reset}`);
+    const res = await testDeviceSsh(
+      active.device.host,
+      active.device.port,
+      active.device.user,
+      active.password,
+      active.device.auth.privateKeyPath,
+    );
+    if (res.ok) {
+      console.log(
+        `\n${C.green}✅ 在线正常！${C.reset} ${res.model} | 固件 ${res.firmware ?? 'N/A'}${res.temp ? ` | CPU ${res.temp}` : ''}`,
+      );
+    } else {
+      console.log(`\n${C.red}❌ 连接失败：${res.error}${C.reset}`);
+    }
+    return false;
+  }
+
+  if (choice === '5' && store.devices.length > 0) {
+    const pick = (await askLine(`输入要删除的序号 [1-${store.devices.length}] 或设备别名: `)).trim();
+    const idx = Number(pick) - 1;
+    const targetId =
+      Number.isInteger(idx) && idx >= 0 && idx < store.devices.length
+        ? store.devices[idx].deviceId
+        : pick;
+    removeSavedDevice(targetId);
+    console.log(`${C.green}✅ 已删除设备 "${targetId}" 及其本地密码。${C.reset}`);
+    return true;
+  }
+
+  return false;
 }
 
 async function runModelInteractiveMenu(currentProfile: ModelProfile | null): Promise<boolean> {
