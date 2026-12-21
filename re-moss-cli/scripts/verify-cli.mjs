@@ -669,6 +669,136 @@ print(buf.decode("utf-8", errors="ignore"))
       return 'real PTY verified: 0 plaintext chars leaked, only ••••••••••• rendered';
     });
 
+    await test('13. Shell unwrapping + mid-turn live steering (turn/steer) verified in real PTY', async () => {
+      const { classifyToolEvent, unwrapShellCommand } = await import(
+        path.join(CLI_ROOT, 'dist', 'tool-presenter.js')
+      );
+      assert.equal(unwrapShellCommand('/bin/zsh -lc "diff -q a.md b.md"'), 'diff -q a.md b.md');
+      const diffCls = classifyToolEvent({
+        id: 'u1',
+        kind: 'command',
+        name: 'shell',
+        detail: `/bin/zsh -lc 'diff -q /a/SKILL.md /b/SKILL.md'`,
+        status: 'completed',
+      });
+      assert.equal(diffCls.category, 'inspect', 'Read-only diff wrapped in /bin/zsh -lc should collapse as inspect');
+      assert.ok(!diffCls.target.includes('/bin/zsh'), diffCls.target);
+
+      // Verify mid-turn live input + steer UI renders and sends `turn/steer` without blocking user input
+      let seenSteerMessage = '';
+      const slowServer = await startMockServer(async (req, res, body) => {
+        if (req.url === '/v1/responses') {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Use chat completions' } }));
+          return;
+        }
+        if (req.url === '/v1/chat/completions') {
+          const allText = JSON.stringify(body.messages || []);
+          if (allText.includes('STOP_AND_STEER_NOW')) {
+            seenSteerMessage = 'STOP_AND_STEER_NOW';
+          }
+          // Delay 1.2s on first turn so user can type mid-turn!
+          if (!seenSteerMessage) {
+            await new Promise((r) => setTimeout(r, 1200));
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+          const reply = seenSteerMessage ? 'STEER_ACK_OK' : 'FIRST_TURN_DONE';
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chatcmpl_steer',
+              model: body.model,
+              choices: [{ index: 0, delta: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
+            })}\n\n`,
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        await runCli([
+          'model',
+          'add',
+          '--name',
+          'steer-test',
+          '--base-url',
+          slowServer.url,
+          '--model',
+          'mock-steer',
+          '--no-auth',
+          '--no-probe',
+          '--protocol',
+          'chat_completions',
+        ]);
+
+        const pyScript = `
+import os, pty, select, subprocess, time, re, sys
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    ["node", sys.argv[1], "-p", "steer-test"],
+    stdin=slave, stdout=slave, stderr=slave,
+    env={**os.environ, "TERM": "xterm-256color"},
+    close_fds=True,
+)
+os.close(slave)
+buf = bytearray()
+def drain(sec):
+    end = time.time() + sec
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                c = os.read(master, 8192)
+                if not c: break
+                buf.extend(c)
+            except OSError:
+                break
+drain(2.5)
+os.write(master, b"start task\\r")
+drain(0.4)
+# Type live mid-turn steer message WHILE Moss is busy!
+os.write(master, b"STOP_AND_STEER_NOW\\r")
+drain(3.5)
+os.write(master, b"/exit\\r")
+try:
+    proc.wait(timeout=4)
+except subprocess.TimeoutExpired:
+    proc.terminate()
+os.close(master)
+clean = re.sub(r"\\x1b\\[[0-9;?]*[ -/]*[@-~]", "", buf.decode("utf-8", errors="ignore"))
+print(clean)
+`;
+        const out = await new Promise((resolve, reject) => {
+          const child = spawn('python3', ['-c', pyScript, BIN], {
+            env: { ...baseEnv, RE_MOSS_DEVICE_HOST: '127.0.0.1', RE_MOSS_DEVICE_PORT: '1' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`PTY test timed out\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`));
+          }, 20_000);
+          child.stdout.on('data', (d) => (stdout += d.toString()));
+          child.stderr.on('data', (d) => (stderr += d.toString()));
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0) resolve(stdout);
+            else reject(new Error(`PTY exited ${code}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`));
+          });
+        });
+        assert.ok(out.includes('直接输入实时插话'), `Missing live busy input footer:\n${out}`);
+        assert.ok(out.includes('↳ 插话：STOP_AND_STEER_NOW'), `Missing live steer confirmation:\n${out}`);
+        assert.ok(out.includes('STEER_ACK_OK') || seenSteerMessage === 'STOP_AND_STEER_NOW', `Steer message not delivered:\n${out}`);
+        return 'shell unwrapped + real PTY mid-turn live input & turn/steer verified!';
+      } finally {
+        await slowServer.close();
+      }
+    });
+
     await test('10. Chinese /model wizard presets, auto naming & messy URL extraction never crash', async () => {
       const { MODEL_PRESETS } = await import(path.join(CLI_ROOT, 'dist', 'presets.js'));
       const { extractValidBaseUrl, suggestProfileName } = await import(path.join(CLI_ROOT, 'dist', 'wizard.js'));

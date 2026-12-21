@@ -31,7 +31,7 @@ import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
 import { askLine, readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.2.9';
+const MOSS_VERSION = '0.3.0';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -106,6 +106,7 @@ function padRightVisual(str: string, width: number): string {
 async function readPromptWithSlashMenu(
   promptLabel: string,
   history: string[],
+  initialBuffer = '',
 ): Promise<string | null> {
   if (!input.isTTY || !output.isTTY) {
     const rl = readline.createInterface({ input, output });
@@ -121,8 +122,8 @@ async function readPromptWithSlashMenu(
 
   return new Promise<string | null>((resolve) => {
     const promptPlainLen = stringDisplayWidth(promptLabel.replace(/\x1b\[[0-9;]*m/g, ''));
-    let buffer = '';
-    let cursor = 0; // code-point index
+    let buffer = initialBuffer;
+    let cursor = Array.from(initialBuffer).length; // code-point index
     let menuIndex = 0;
     let renderedMenuLines = 0;
     let historyIdx = history.length;
@@ -746,23 +747,61 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   };
   let spinnerTimer: NodeJS.Timeout | null = null;
   let spinnerLabel = '';
+  let footerVisibleLines = 0; // 0 = hidden, 1 = spinner only, 2 = spinner + live input bar
   const spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   let spinnerIdx = 0;
+
+  // Mid-turn live input state (allows typing & steering while Moss is executing!)
+  let liveInputActive = false;
+  let liveDraft = '';
+  let liveCursor = 0;
+  let liveInputWasRaw = false;
+  const queuedMessages: string[] = [];
+  let carryOverDraft = '';
+
+  const clearFooter = () => {
+    if (!output.isTTY || footerVisibleLines === 0) return;
+    if (footerVisibleLines === 2) {
+      output.write('\r\x1b[2K\x1b[1A\r\x1b[2K');
+    } else {
+      output.write('\r\x1b[2K');
+    }
+    footerVisibleLines = 0;
+  };
 
   const stopSpinner = () => {
     if (spinnerTimer) {
       clearInterval(spinnerTimer);
       spinnerTimer = null;
-      output.write('\r\x1b[2K');
     }
+    clearFooter();
   };
 
   const renderSpinnerFrame = () => {
     if (!output.isTTY) return;
+    clearFooter();
+    const cols = Math.max(50, output.columns || 90);
     const f = spinnerFrames[spinnerIdx++ % spinnerFrames.length];
-    const maxCols = Math.max(40, (output.columns || 90) - 4);
-    const safeLabel = truncateVisual(spinnerLabel, maxCols);
-    output.write(`\r\x1b[2K${C.cyan}${f}${C.reset} ${C.dim}${safeLabel}${C.reset}`);
+    const hint = liveInputActive ? '  (直接输入实时插话 · Esc 中断)' : '';
+    const hintWidth = stringDisplayWidth(hint);
+    const labelBudget = Math.max(16, cols - 4 - hintWidth);
+    const safeLabel = truncateVisual(spinnerLabel, labelBudget);
+    output.write(`${C.cyan}${f}${C.reset} ${C.dim}${safeLabel}${hint}${C.reset}`);
+
+    if (liveInputActive) {
+      const promptPrefix = `${C.dim}moss ❯ ${C.reset}`;
+      const promptWidth = 7;
+      const chars = Array.from(liveDraft);
+      const maxDraftCols = Math.max(16, cols - promptWidth - 2);
+      const displayDraft = truncateVisual(liveDraft, maxDraftCols);
+      output.write(`\n${promptPrefix}${displayDraft}`);
+      const beforeCursor = chars.slice(0, liveCursor).join('');
+      const cursorCol = Math.min(cols, promptWidth + stringDisplayWidth(beforeCursor) + 1);
+      output.write(`\x1b[${cursorCol}G`);
+      footerVisibleLines = 2;
+    } else {
+      footerVisibleLines = 1;
+    }
   };
 
   const startSpinner = (label: string) => {
@@ -775,6 +814,147 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
     spinnerIdx = 0;
     renderSpinnerFrame();
     spinnerTimer = setInterval(renderSpinnerFrame, 90);
+  };
+
+  const submitLiveSteer = (rawMsg: string) => {
+    const msg = rawMsg.trim();
+    if (!msg) return;
+    liveDraft = '';
+    liveCursor = 0;
+    if (history[history.length - 1] !== msg) {
+      history.push(msg);
+    }
+    clearFooter();
+    if (mdStream.hasEmitted) {
+      mdStream.finish();
+    }
+    console.log(`  ${C.cyan}↳ 插话：${C.reset}${msg}`);
+    startSpinner('Moss 已收到插话，正在调整方向...');
+    void engine.steerTurn(msg).then((accepted) => {
+      if (!accepted) {
+        queuedMessages.push(msg);
+      }
+    });
+  };
+
+  const onBusyKeyData = (buf: Buffer) => {
+    if (!liveInputActive) return;
+    const str = buf.toString('utf8');
+    const chars = Array.from(liveDraft);
+
+    if (str === '\u0003') {
+      stopSpinner();
+      if (mdStream.hasEmitted) mdStream.finish();
+      console.log(`${C.yellow}正在中断当前任务...${C.reset}`);
+      void engine.interruptTurn();
+      return;
+    }
+
+    if (str === '\x1b') {
+      if (liveDraft.length > 0) {
+        liveDraft = '';
+        liveCursor = 0;
+        if (spinnerTimer) renderSpinnerFrame();
+      } else {
+        stopSpinner();
+        if (mdStream.hasEmitted) mdStream.finish();
+        console.log(`${C.yellow}正在中断当前任务...${C.reset}`);
+        void engine.interruptTurn();
+      }
+      return;
+    }
+
+    if (str === '\r' || str === '\n') {
+      if (liveDraft.trim()) {
+        submitLiveSteer(liveDraft);
+      }
+      return;
+    }
+
+    if (str === '\u007f' || str === '\b') {
+      if (liveCursor > 0) {
+        chars.splice(liveCursor - 1, 1);
+        liveCursor--;
+        liveDraft = chars.join('');
+        if (spinnerTimer) renderSpinnerFrame();
+      }
+      return;
+    }
+
+    if (str === '\x1b[D') {
+      if (liveCursor > 0) {
+        liveCursor--;
+        if (spinnerTimer) renderSpinnerFrame();
+      }
+      return;
+    }
+    if (str === '\x1b[C') {
+      if (liveCursor < chars.length) {
+        liveCursor++;
+        if (spinnerTimer) renderSpinnerFrame();
+      }
+      return;
+    }
+    if (str === '\u0001' || str === '\x1b[H') {
+      liveCursor = 0;
+      if (spinnerTimer) renderSpinnerFrame();
+      return;
+    }
+    if (str === '\u0005' || str === '\x1b[F') {
+      liveCursor = chars.length;
+      if (spinnerTimer) renderSpinnerFrame();
+      return;
+    }
+    if (str === '\u0015') {
+      liveDraft = '';
+      liveCursor = 0;
+      if (spinnerTimer) renderSpinnerFrame();
+      return;
+    }
+
+    // Ignore other escape sequences (arrow up/down, mouse, etc.)
+    if (str.startsWith('\x1b')) return;
+
+    const trailingEnter = str.endsWith('\r') || str.endsWith('\n');
+    const body = str.replace(/[\r\n]+$/, '');
+    const cleaned = body.replace(/[\x00-\x1f\x7f]/g, '');
+    if (cleaned) {
+      const insert = Array.from(cleaned);
+      chars.splice(liveCursor, 0, ...insert);
+      liveCursor += insert.length;
+      liveDraft = chars.join('');
+    }
+    if (trailingEnter && liveDraft.trim()) {
+      submitLiveSteer(liveDraft);
+      return;
+    }
+    if (spinnerTimer) renderSpinnerFrame();
+  };
+
+  const startBusyLiveInput = () => {
+    if (!input.isTTY || !output.isTTY || liveInputActive) return;
+    liveDraft = '';
+    liveCursor = 0;
+    liveInputActive = true;
+    liveInputWasRaw = Boolean(input.isRaw);
+    input.setRawMode(true);
+    input.resume();
+    input.on('data', onBusyKeyData);
+  };
+
+  const stopBusyLiveInput = (preserveDraft: boolean) => {
+    if (!liveInputActive) return;
+    if (preserveDraft && liveDraft) {
+      carryOverDraft = liveDraft;
+    }
+    liveDraft = '';
+    liveCursor = 0;
+    liveInputActive = false;
+    input.off('data', onBusyKeyData);
+    if (input.isTTY) {
+      input.setRawMode(liveInputWasRaw);
+      input.pause();
+    }
   };
 
   const presenter = new ToolActivityPresenter(toolDisplayMode, {
@@ -902,6 +1082,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
 
     presenter.flushInspectBatch();
     stopSpinner();
+    stopBusyLiveInput(false);
     if (mdStream.hasEmitted) {
       mdStream.finish();
     }
@@ -930,6 +1111,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         engine.respondApproval(req.rpcId, req.method, 'allow');
         console.log(`  ${C.green}✓ 已允许本次。${C.reset}`);
       }
+      if (busy) startBusyLiveInput();
       startSpinner('Moss 继续执行中...');
     } finally {
       rl.close();
@@ -944,6 +1126,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
     presenter.flushInspectBatch();
     presenter.resetTurn();
     stopSpinner();
+    stopBusyLiveInput(true);
     if (mdStream.hasEmitted) {
       mdStream.finish();
     } else {
@@ -1002,7 +1185,15 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         pendingDeviceNotice = null;
       }
       const promptStr = `${C.bold}${C.cyan}moss${C.reset}${C.dim} ❯ ${C.reset}`;
-      const rawLine = await readPromptWithSlashMenu(promptStr, history);
+      let rawLine: string | null;
+      if (queuedMessages.length > 0) {
+        rawLine = queuedMessages.shift()!;
+        console.log(`${promptStr}${rawLine}`);
+      } else {
+        const initDraft = carryOverDraft;
+        carryOverDraft = '';
+        rawLine = await readPromptWithSlashMenu(promptStr, history, initDraft);
+      }
       if (rawLine === null) {
         console.log(`${C.dim}再见！${C.reset}`);
         break;
@@ -1203,11 +1394,13 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
           busy = true;
           mdStream.reset();
           presenter.resetTurn();
+          startBusyLiveInput();
           startSpinner('Moss 正在探测板卡...');
           await new Promise<void>((res) => {
             turnDoneResolver = res;
             engine.sendTurn(promptText).catch((err) => {
               stopSpinner();
+              stopBusyLiveInput(true);
               console.error(`${C.red}发送失败：${err instanceof Error ? err.message : String(err)}${C.reset}\n`);
               busy = false;
               turnDoneResolver = null;
@@ -1235,11 +1428,13 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       busy = true;
       mdStream.reset();
       presenter.resetTurn();
+      startBusyLiveInput();
       startSpinner('Moss 正在思考...');
       await new Promise<void>((res) => {
         turnDoneResolver = res;
         engine.sendTurn(line).catch((err) => {
           stopSpinner();
+          stopBusyLiveInput(true);
           console.error(`${C.red}发送失败：${err instanceof Error ? err.message : String(err)}${C.reset}\n`);
           busy = false;
           turnDoneResolver = null;
@@ -1255,6 +1450,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       deviceWatchTimer = null;
     }
     stopSpinner();
+    stopBusyLiveInput(false);
     process.off('SIGINT', onSigInt);
     await engine.stop();
   }

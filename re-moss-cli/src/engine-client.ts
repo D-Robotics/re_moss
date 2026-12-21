@@ -381,6 +381,24 @@ export class MossEngineClient extends EventEmitter {
     this.activeTurnId = res.turn?.id ?? null;
   }
 
+  /**
+   * Inject a live user message into the currently running turn via `turn/steer`.
+   * Returns true if accepted by the active turn, or false if the turn already ended.
+   */
+  async steerTurn(text: string): Promise<boolean> {
+    if (!this.threadId || !this.activeTurnId) return false;
+    try {
+      await this.request('turn/steer', {
+        threadId: this.threadId,
+        expectedTurnId: this.activeTurnId,
+        input: [{ type: 'text', text }],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async interruptTurn(): Promise<void> {
     if (!this.threadId || !this.activeTurnId) return;
     try {

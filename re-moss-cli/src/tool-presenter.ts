@@ -82,8 +82,22 @@ function shortPath(p: string): string {
   return `…/${parts.slice(-2).join('/')}`;
 }
 
+export function unwrapShellCommand(raw: string): string {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^\/(?:usr\/)?bin\/(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/);
+  if (!m) return trimmed;
+  let inner = m[1].trim();
+  if (
+    (inner.startsWith('"') && inner.endsWith('"')) ||
+    (inner.startsWith("'") && inner.endsWith("'"))
+  ) {
+    inner = inner.slice(1, -1);
+  }
+  return inner.trim();
+}
+
 function isReadOnlyShellCommand(raw: string): boolean {
-  const cmd = raw.trim();
+  const cmd = unwrapShellCommand(raw);
   if (!cmd) return true;
 
   // Strip safe stderr/stdout-to-null redirects before checking for output redirection
@@ -106,12 +120,12 @@ function isReadOnlyShellCommand(raw: string): boolean {
 
   // Recognize common read-only inspection commands
   const readOnlyRe =
-    /(?:^|[;&|]\s*)(?:cd|ls|ll|cat|head|tail|find|grep|egrep|fgrep|rg|awk|sed|cut|sort|uniq|wc|tr|echo|printf|pwd|whoami|id|uname|hostname|uptime|df|du|free|top|ps|pgrep|which|whereis|type|stat|file|readlink|realpath|lsmod|lsusb|lspci|lscpu|lsblk|ip|ifconfig|ss|netstat|env|printenv|date|dmesg|journalctl|i2cdetect|v4l2-ctl|hrut_somstatus|ros2\s+(?:topic|node|param|service|interface|pkg)\s+(?:list|info|echo|show)|git\s+(?:status|log|diff|branch|show|rev-parse))\b/;
+    /(?:^|[;&|]\s*)(?:cd|ls|ll|cat|head|tail|find|grep|egrep|fgrep|rg|diff|cmp|awk|sed|cut|sort|uniq|wc|tr|echo|printf|pwd|whoami|id|uname|hostname|uptime|df|du|free|top|ps|pgrep|which|whereis|type|stat|file|readlink|realpath|lsmod|lsusb|lspci|lscpu|lsblk|ip|ifconfig|ss|netstat|env|printenv|date|dmesg|journalctl|i2cdetect|v4l2-ctl|hrut_somstatus|ros2\s+(?:topic|node|param|service|interface|pkg)\s+(?:list|info|echo|show)|git\s+(?:status|log|diff|branch|show|rev-parse))\b/;
   return readOnlyRe.test(sanitized);
 }
 
 function summarizeCommand(raw: string): string {
-  const clean = raw
+  const clean = unwrapShellCommand(raw)
     .replace(/\s*2>\s*\/dev\/null/g, '')
     .replace(/\s*2>&1/g, '')
     .replace(/\s+/g, ' ')
