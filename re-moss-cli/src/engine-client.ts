@@ -32,6 +32,14 @@ export interface ToolEvent {
   outputSnippet?: string;
 }
 
+export interface ThreadSummary {
+  id: string;
+  preview: string;
+  name?: string;
+  cwd?: string;
+  updatedAt?: number;
+}
+
 export interface EngineStartOptions {
   profile: ModelProfile | null;
   useChatGptAuth?: boolean;
@@ -70,6 +78,7 @@ export class MossEngineClient extends EventEmitter {
   private stdoutBuf = '';
   private threadId: string | null = null;
   private activeTurnId: string | null = null;
+  private turnHistory: string[] = [];
   private mcpStatus = new Map<string, string>();
   private currentModelName = '';
   private currentCwd = process.cwd();
@@ -367,6 +376,7 @@ export class MossEngineClient extends EventEmitter {
     const id = res.thread?.id || res.threadId;
     if (!id) throw new Error('Engine failed to create session thread.');
     this.threadId = id;
+    this.turnHistory = [];
     return id;
   }
 
@@ -379,6 +389,68 @@ export class MossEngineClient extends EventEmitter {
       input: [{ type: 'text', text }],
     })) as { turn?: { id?: string } };
     this.activeTurnId = res.turn?.id ?? null;
+    if (this.activeTurnId) {
+      this.turnHistory.push(this.activeTurnId);
+    }
+  }
+
+  async compactThread(): Promise<void> {
+    if (!this.threadId) throw new Error('当前没有活跃会话可压缩。');
+    await this.request('thread/compact/start', {
+      threadId: this.threadId,
+    });
+  }
+
+  async listThreads(limit = 12): Promise<ThreadSummary[]> {
+    const res = (await this.request('thread/list', {
+      limit,
+    })) as { data?: Array<Record<string, unknown>> };
+    const rows = Array.isArray(res?.data) ? res.data : [];
+    return rows
+      .filter((r) => typeof r.id === 'string')
+      .map((r) => ({
+        id: String(r.id),
+        preview: String(r.preview || '').replace(/\s+/g, ' ').trim(),
+        name: typeof r.name === 'string' && r.name ? r.name : undefined,
+        cwd: typeof r.cwd === 'string' ? r.cwd : undefined,
+        updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : undefined,
+      }));
+  }
+
+  async resumeThread(
+    threadId: string,
+    opts?: { model?: string; cwd?: string; approvalPolicy?: string; sandbox?: string },
+  ): Promise<ThreadSummary> {
+    const res = (await this.request('thread/resume', {
+      threadId,
+      ...(opts?.model ? { model: opts.model } : {}),
+      ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts?.approvalPolicy ? { approvalPolicy: opts.approvalPolicy } : {}),
+      ...(opts?.sandbox ? { sandbox: opts.sandbox } : {}),
+    })) as { thread?: Record<string, unknown> };
+    const t = res?.thread ?? {};
+    const id = String(t.id || threadId);
+    this.threadId = id;
+    this.activeTurnId = null;
+    this.turnHistory = [];
+    return {
+      id,
+      preview: String(t.preview || '').replace(/\s+/g, ' ').trim(),
+      name: typeof t.name === 'string' && t.name ? t.name : undefined,
+      cwd: typeof t.cwd === 'string' ? t.cwd : undefined,
+      updatedAt: typeof t.updatedAt === 'number' ? t.updatedAt : undefined,
+    };
+  }
+
+  async undoLastTurn(): Promise<{ revertedTurnId: string } | null> {
+    if (!this.threadId || this.turnHistory.length === 0) return null;
+    const lastTurnId = this.turnHistory[this.turnHistory.length - 1];
+    await this.request('thread/revert', {
+      threadId: this.threadId,
+      beforeTurnId: lastTurnId,
+    });
+    this.turnHistory.pop();
+    return { revertedTurnId: lastTurnId };
   }
 
   /**

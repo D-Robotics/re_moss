@@ -1,6 +1,8 @@
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
+import { askBtwSideQuestion } from './btw.js';
 import { resolveReMossAssets } from './codex-launcher.js';
 import {
   formatDeviceMask,
@@ -31,7 +33,7 @@ import { ToolActivityPresenter, truncateVisual } from './tool-presenter.js';
 import type { ModelProfile } from './types.js';
 import { askLine, readSecretMasked, runModelKeyWizard, runModelWizard } from './wizard.js';
 
-const MOSS_VERSION = '0.3.0';
+const MOSS_VERSION = '0.4.0';
 
 // ANSI styling helpers (zero external dependencies)
 const C = {
@@ -53,6 +55,13 @@ interface SlashCommandDef {
 }
 
 export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
+  { cmd: '/btw', desc: '旁路快问（不打断当前任务、不污染主上下文，执行中也能直接用）' },
+  { cmd: '/plan', desc: '切换只读规划模式（只查证出方案，绝不擅自改代码/动板卡）' },
+  { cmd: '/compact', desc: '压缩当前对话上下文（长任务省 Token、防降智）' },
+  { cmd: '/undo', desc: '回退上一轮对话（走偏时一键撤回）' },
+  { cmd: '/resume', desc: '列出并恢复历史 Moss 会话' },
+  { cmd: '/diff', desc: '查看当前目录的 Git 代码改动摘要' },
+  { cmd: '/copy', desc: '一键复制上一条 Moss 回复到剪贴板' },
   { cmd: '/model', desc: '配置或切换模型、Base URL 与 API Key（支持在线拉取模型列表）' },
   { cmd: '/device', desc: '扫描局域网或连接/切换 RDK 开发板（IP / 用户名 / 掩码密码）' },
   { cmd: '/permissions', desc: '切换执行权限模式：Turbo 全自动(默认) / Auto / Review' },
@@ -694,6 +703,10 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   let deviceWatchTimer: NodeJS.Timeout | null = null;
   let lastTokens = 0;
   let busy = false;
+  let planMode = false;
+  let lastUserMessage = '';
+  let currentAssistantText = '';
+  let lastAssistantMessage = '';
   const mdStream = new StreamMarkdownRenderer((chunk) => output.write(chunk));
 
   const updateWindowTitle = () => {
@@ -816,11 +829,99 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
     spinnerTimer = setInterval(renderSpinnerFrame, 90);
   };
 
+  const printBtwCard = (question: string, answer: string, latencyMs: number, isError = false) => {
+    const cols = Math.max(54, Math.min(84, (output.columns || 80) - 4));
+    const title = isError
+      ? ` /btw 旁路失败 `
+      : ` /btw 旁路快答 (${(latencyMs / 1000).toFixed(1)}s) `;
+    const barLen = Math.max(4, cols - 2 - stringDisplayWidth(title));
+    console.log(`\n${C.dim}╭─${C.cyan}${title}${C.dim}${'─'.repeat(barLen)}${C.reset}`);
+    console.log(`${C.dim}│ Q: ${truncateVisual(question, cols - 6)}${C.reset}`);
+    const bodyLines = answer.replace(/\r\n/g, '\n').split('\n');
+    for (const ln of bodyLines) {
+      if (isError) {
+        console.log(`${C.dim}│${C.reset} ${C.red}${ln}${C.reset}`);
+      } else {
+        console.log(`${C.dim}│${C.reset} ${ln}`);
+      }
+    }
+    console.log(`${C.dim}╰${'─'.repeat(cols)}${C.reset}`);
+  };
+
+  const buildBtwContextSnippet = (): string | undefined => {
+    const parts: string[] = [];
+    if (lastUserMessage) {
+      parts.push(`用户上一问：${lastUserMessage.slice(0, 220)}`);
+    }
+    if (lastAssistantMessage) {
+      parts.push(`Moss 上一答：${lastAssistantMessage.slice(0, 380)}`);
+    }
+    return parts.length > 0 ? parts.join('\n') : undefined;
+  };
+
+  const runBtwQuery = async (question: string, duringBusy: boolean) => {
+    if (!activeProfile) {
+      const msg = '尚未配置模型，无法使用 /btw（请先运行 /model）。';
+      if (duringBusy) {
+        clearFooter();
+        printBtwCard(question, msg, 0, true);
+        if (spinnerTimer) renderSpinnerFrame();
+      } else {
+        console.log(`${C.yellow}${msg}${C.reset}\n`);
+      }
+      return;
+    }
+
+    if (!duringBusy) {
+      startSpinner('Moss /btw 快答中...');
+    }
+    const res = await askBtwSideQuestion({
+      profile: activeProfile,
+      question,
+      recentContext: buildBtwContextSnippet(),
+    });
+    if (duringBusy) {
+      clearFooter();
+      if (mdStream.hasEmitted) mdStream.finish();
+      if (res.ok) {
+        printBtwCard(question, res.answer, res.latencyMs, false);
+      } else {
+        printBtwCard(question, res.error || '未知错误', res.latencyMs, true);
+      }
+      if (busy && spinnerTimer) renderSpinnerFrame();
+    } else {
+      stopSpinner();
+      if (res.ok) {
+        printBtwCard(question, res.answer, res.latencyMs, false);
+      } else {
+        printBtwCard(question, res.error || '未知错误', res.latencyMs, true);
+      }
+      console.log('');
+    }
+  };
+
   const submitLiveSteer = (rawMsg: string) => {
     const msg = rawMsg.trim();
     if (!msg) return;
     liveDraft = '';
     liveCursor = 0;
+
+    // Support `/btw <question>` concurrently WITHOUT interrupting or steering the active turn!
+    if (/^\/btw(?:\s+|$)/i.test(msg)) {
+      const q = msg.replace(/^\/btw\s*/i, '').trim();
+      clearFooter();
+      if (mdStream.hasEmitted) mdStream.finish();
+      if (!q) {
+        console.log(`  ${C.yellow}用法：/btw <你的顺带问题>${C.reset}`);
+        if (spinnerTimer) renderSpinnerFrame();
+        return;
+      }
+      console.log(`  ${C.dim}↳ /btw 旁路提问：${q}（主任务继续运行）${C.reset}`);
+      if (spinnerTimer) renderSpinnerFrame();
+      void runBtwQuery(q, true);
+      return;
+    }
+
     if (history[history.length - 1] !== msg) {
       history.push(msg);
     }
@@ -1009,12 +1110,16 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       ),
     );
     console.log(boxLine(`Device: ${devicePlain}`, `${C.dim}Device:${C.reset} ${deviceLabel}`));
-    const permsText = formatPermissionMode(permissionMode);
-    const permsPlain = `Perms : ● ${permsText}  (/permissions 切换)`;
-    const permsStyled = `${C.dim}Perms :${C.reset} ${permissionMode === 'turbo' ? `${C.green}● ${permsText}${C.reset}` : `${C.yellow}● ${permsText}${C.reset}`}  ${C.dim}(/permissions 切换)${C.reset}`;
+    const permsText = planMode
+      ? 'Plan 只读规划模式 (/plan 退出)'
+      : `${formatPermissionMode(permissionMode)}  (/permissions 切换)`;
+    const permsPlain = `Perms : ● ${permsText}`;
+    const permsStyled = planMode
+      ? `${C.dim}Perms :${C.reset} ${C.cyan}● Plan 只读规划模式${C.reset}  ${C.dim}(/plan 退出)${C.reset}`
+      : `${C.dim}Perms :${C.reset} ${permissionMode === 'turbo' ? `${C.green}● ${formatPermissionMode(permissionMode)}${C.reset}` : `${C.yellow}● ${formatPermissionMode(permissionMode)}${C.reset}`}  ${C.dim}(/permissions 切换)${C.reset}`;
     console.log(boxLine(permsPlain, permsStyled));
     console.log(`${C.cyan}╰${hr}╯${C.reset}`);
-    console.log(`${C.dim}输入 / 弹出命令提示 (/model /device /permissions /key /skills /doctor /new /help)${C.reset}\n`);
+    console.log(`${C.dim}输入 / 弹出命令提示 (/btw /plan /compact /undo /resume /model /device /help)${C.reset}\n`);
   };
 
   const bootEngine = async () => {
@@ -1056,6 +1161,7 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   engine.on('delta', (text: string) => {
     presenter.flushInspectBatch();
     stopSpinner();
+    currentAssistantText += text;
     mdStream.push(text);
   });
 
@@ -1067,6 +1173,14 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
   });
 
   engine.on('approval', async (req: ApprovalRequestEvent) => {
+    if (planMode) {
+      engine.respondApproval(req.rpcId, req.method, 'deny');
+      clearFooter();
+      console.log(`  ${C.cyan}⊘ Plan 只读模式已拦截变更操作 [${req.title}]（输入 /plan 退出后可执行）${C.reset}`);
+      if (busy && spinnerTimer) renderSpinnerFrame();
+      return;
+    }
+
     const approvalKey = `${req.method}:${req.title}:${req.detail.split('\n')[0].slice(0, 60)}`;
     const serverKey = `${req.method}:${req.title}`;
     // In Turbo mode or once session-approved with `a`, auto-approve silently without interrupting
@@ -1127,6 +1241,10 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
     presenter.resetTurn();
     stopSpinner();
     stopBusyLiveInput(true);
+    if (currentAssistantText.trim()) {
+      lastAssistantMessage = currentAssistantText.trim();
+    }
+    currentAssistantText = '';
     if (mdStream.hasEmitted) {
       mdStream.finish();
     } else {
@@ -1184,7 +1302,9 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
         console.log(pendingDeviceNotice);
         pendingDeviceNotice = null;
       }
-      const promptStr = `${C.bold}${C.cyan}moss${C.reset}${C.dim} ❯ ${C.reset}`;
+      const promptStr = planMode
+        ? `${C.cyan}[plan]${C.reset} ${C.bold}${C.cyan}moss${C.reset}${C.dim} ❯ ${C.reset}`
+        : `${C.bold}${C.cyan}moss${C.reset}${C.dim} ❯ ${C.reset}`;
       let rawLine: string | null;
       if (queuedMessages.length > 0) {
         rawLine = queuedMessages.shift()!;
@@ -1221,7 +1341,193 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
           for (const s of SLASH_COMMANDS) {
             console.log(`  ${C.cyan}${s.cmd.padEnd(14)}${C.reset} ${s.desc}`);
           }
-          console.log(`${C.dim}\n提示：输入框打 / 即实时弹出候选；↑/↓ 选命令，Tab 补全，Enter 执行；生成时按 Ctrl+C 中断。${C.reset}\n`);
+          console.log(`${C.dim}\n提示：输入 / 弹出命令提示；执行中可直接打字回车插话、敲 /btw 旁路快问、或按 Esc 中断。${C.reset}\n`);
+          continue;
+        }
+
+        if (lower === '/btw') {
+          let q = rest.join(' ').trim();
+          if (!q) {
+            q = (await askLine('顺带问 Moss 什么（不影响主上下文，输入 0 取消）：')).trim();
+            if (!q || q === '0') continue;
+          }
+          await runBtwQuery(q, false);
+          continue;
+        }
+
+        if (lower === '/plan') {
+          const arg = rest[0]?.toLowerCase();
+          if (arg === 'on') planMode = true;
+          else if (arg === 'off') planMode = false;
+          else planMode = !planMode;
+          console.log(
+            planMode
+              ? `${C.cyan}📋 已开启 Plan 只读规划模式：Moss 只做只读探查与方案设计，不会改文件或动板卡（再次输入 /plan 退出）。${C.reset}\n`
+              : `${C.green}⚡ 已退出 Plan 模式，恢复正常执行（当前权限：${formatPermissionMode(permissionMode)}）。${C.reset}\n`,
+          );
+          continue;
+        }
+
+        if (lower === '/compact') {
+          if (!engine.isRunning) {
+            console.log(`${C.yellow}Moss 引擎未启动，请先运行 /model。${C.reset}\n`);
+            continue;
+          }
+          busy = true;
+          currentAssistantText = '';
+          mdStream.reset();
+          presenter.resetTurn();
+          startSpinner('Moss 正在压缩当前对话上下文...');
+          await new Promise<void>((res) => {
+            turnDoneResolver = res;
+            engine.compactThread().catch((err) => {
+              stopSpinner();
+              console.log(
+                `${C.yellow}⚠️  上下文压缩未完成：${err instanceof Error ? err.message : String(err)}${C.reset}\n`,
+              );
+              busy = false;
+              turnDoneResolver = null;
+              res();
+            });
+          });
+          console.log(`${C.green}✅ 上下文压缩完成，可继续当前任务。${C.reset}\n`);
+          continue;
+        }
+
+        if (lower === '/undo') {
+          if (!engine.isRunning) {
+            console.log(`${C.yellow}Moss 引擎未启动。${C.reset}\n`);
+            continue;
+          }
+          const res = await engine.undoLastTurn();
+          if (!res) {
+            console.log(`${C.yellow}当前会话没有可回退的上一轮对话。${C.reset}\n`);
+            continue;
+          }
+          console.log(`${C.green}↩ 已回退上一轮对话上下文。${C.reset}`);
+          try {
+            const dirty = execFileSync('git', ['status', '-s'], { cwd, encoding: 'utf8' }).trim();
+            if (dirty) {
+              const count = dirty.split('\n').length;
+              console.log(
+                `${C.dim}  提示：当前目录有 ${count} 处本地文件变更，可输入 /diff 查看或用 git checkout 还原。${C.reset}`,
+              );
+            }
+          } catch {
+            // Not a git repo
+          }
+          console.log('');
+          continue;
+        }
+
+        if (lower === '/resume') {
+          if (!engine.isRunning) {
+            console.log(`${C.yellow}Moss 引擎未启动，请先运行 /model。${C.reset}\n`);
+            continue;
+          }
+          const threads = await engine.listThreads(12);
+          if (threads.length === 0) {
+            console.log(`${C.dim}暂无可恢复的历史会话。${C.reset}\n`);
+            continue;
+          }
+          console.log(`\n${C.bold}${C.cyan}=== Moss 历史会话 (/resume) ===${C.reset}`);
+          threads.forEach((t, idx) => {
+            const currentMark = t.id === engine.activeThreadId ? `${C.green}*${C.reset}` : ' ';
+            const title = truncateVisual(t.name || t.preview || '(空会话)', 56);
+            const timeStr = t.updatedAt
+              ? new Date(t.updatedAt * 1000).toLocaleString('zh-CN', {
+                  month: '2-digit',
+                  day: '2-digit',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })
+              : '';
+            console.log(
+              `  ${currentMark} [${String(idx + 1).padStart(2)}] ${title}${timeStr ? `  ${C.dim}${timeStr}${C.reset}` : ''}`,
+            );
+          });
+          const pick = (await askLine(`\n选择要恢复的会话序号 [1-${threads.length}]（0 取消）：`)).trim();
+          if (!pick || pick === '0') {
+            console.log('');
+            continue;
+          }
+          const pIdx = Number(pick) - 1;
+          if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx >= threads.length) {
+            console.log(`${C.yellow}无效序号。${C.reset}\n`);
+            continue;
+          }
+          const target = threads[pIdx];
+          const resumed = await engine.resumeThread(target.id, {
+            model: activeProfile?.model,
+            cwd,
+            approvalPolicy: permissionMode === 'turbo' ? 'never' : 'on-request',
+            sandbox: permissionMode === 'turbo' ? 'danger-full-access' : 'workspace-write',
+          });
+          lastTokens = 0;
+          console.log(
+            `${C.green}✅ 已恢复会话：${truncateVisual(resumed.name || resumed.preview || resumed.id, 60)}${C.reset}\n`,
+          );
+          continue;
+        }
+
+        if (lower === '/copy') {
+          if (!lastAssistantMessage) {
+            console.log(`${C.yellow}当前还没有可复制的 Moss 回复。${C.reset}\n`);
+            continue;
+          }
+          const copyCmd: [string, string[]] =
+            process.platform === 'darwin'
+              ? ['pbcopy', []]
+              : process.platform === 'win32'
+                ? ['clip', []]
+                : ['xclip', ['-selection', 'clipboard']];
+          const res = spawnSync(copyCmd[0], copyCmd[1], {
+            input: lastAssistantMessage,
+            encoding: 'utf8',
+          });
+          if (res.status === 0) {
+            console.log(
+              `${C.green}✅ 已复制上一条回复到剪贴板（${lastAssistantMessage.length} 字符）。${C.reset}\n`,
+            );
+          } else {
+            console.log(
+              `${C.yellow}⚠️  剪贴板命令 (${copyCmd[0]}) 不可用，请手动复制。${C.reset}\n`,
+            );
+          }
+          continue;
+        }
+
+        if (lower === '/diff') {
+          try {
+            const statusOut = execFileSync('git', ['status', '-s'], { cwd, encoding: 'utf8' }).trim();
+            const statOut = execFileSync('git', ['diff', '--stat'], { cwd, encoding: 'utf8' }).trim();
+            if (!statusOut && !statOut) {
+              console.log(`${C.dim}当前目录工作区干净，没有未提交的 Git 改动。${C.reset}\n`);
+              continue;
+            }
+            console.log(`\n${C.bold}${C.cyan}=== 当前目录 Git 改动 (/diff) ===${C.reset}`);
+            if (statusOut) {
+              console.log(`${C.dim}${statusOut}${C.reset}`);
+            }
+            if (statOut) {
+              console.log(`\n${statOut}`);
+              const diffOut = execFileSync('git', ['diff', '--color=always'], {
+                cwd,
+                encoding: 'utf8',
+              });
+              const diffLines = diffOut.split('\n');
+              const maxLines = 60;
+              console.log('\n' + diffLines.slice(0, maxLines).join('\n'));
+              if (diffLines.length > maxLines) {
+                console.log(
+                  `${C.dim}... 省略剩余 ${diffLines.length - maxLines} 行（可在终端运行 git diff 查看全部）${C.reset}`,
+                );
+              }
+            }
+            console.log('');
+          } catch {
+            console.log(`${C.yellow}当前目录不是 Git 仓库（${cwd}）。${C.reset}\n`);
+          }
           continue;
         }
 
@@ -1426,13 +1732,18 @@ export async function runMossTui(opts: MossTuiOptions): Promise<number> {
       }
 
       busy = true;
+      lastUserMessage = line;
+      currentAssistantText = '';
       mdStream.reset();
       presenter.resetTurn();
       startBusyLiveInput();
-      startSpinner('Moss 正在思考...');
+      startSpinner(planMode ? 'Moss (Plan 只读模式) 正在分析...' : 'Moss 正在思考...');
+      const outgoingPrompt = planMode
+        ? `[Moss Plan Mode — 只读规划模式：请仅做只读探查与方案设计，禁止修改任何本地或板端文件、禁止执行写入/安装/重启类变更命令；请直接输出清晰方案等待用户确认。]\n\n${line}`
+        : line;
       await new Promise<void>((res) => {
         turnDoneResolver = res;
-        engine.sendTurn(line).catch((err) => {
+        engine.sendTurn(outgoingPrompt).catch((err) => {
           stopSpinner();
           stopBusyLiveInput(true);
           console.error(`${C.red}发送失败：${err instanceof Error ? err.message : String(err)}${C.reset}\n`);

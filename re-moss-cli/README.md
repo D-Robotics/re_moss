@@ -15,7 +15,7 @@ Standalone CLI agent for D-Robotics RDK boards (X3 / X5 / Ultra / S100 / S600) a
 Requires **Node.js >= 22**.
 
 ```bash
-npm install -g https://github.com/D-Robotics/re_moss/releases/download/v0.3.0/re-moss-0.3.0.tgz
+npm install -g https://github.com/D-Robotics/re_moss/releases/download/v0.4.0/re-moss-0.4.0.tgz
 ```
 
 ## Quick Start
@@ -25,6 +25,12 @@ re-moss
 ```
 
 Inside Moss, type **`/`** to see all interactive commands:
+- `/btw <question>` — Ask a quick side-question without interrupting the active task or polluting main context
+- `/plan` — Toggle read-only planning mode (inspect & propose plans without editing files or mutating the board)
+- `/compact` — Compact long conversation context via native engine compaction
+- `/undo` — Revert the last turn cleanly
+- `/resume` — List and resume previous Moss sessions
+- `/diff` / `/copy` — Inspect workspace Git diff or copy the last answer to clipboard
 - `/model` — Configure or switch LLM model, Base URL & API Key
 - `/device` — Scan LAN or connect/switch RDK board (IP / username / masked password)
 - `/permissions` — Switch permission mode: `Turbo` (default, fully automatic) / `Auto` / `Review`

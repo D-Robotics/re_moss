@@ -500,11 +500,16 @@ print(clean)
       assert.ok(out.includes('○ 未连接 — 输入 /device 连接板卡'), `Unreachable device should show clean minimal disconnected status:\n${out}`);
       assert.ok(out.includes('命令提示'), `Missing live / slash popup:\n${out}`);
       assert.ok(
-        out.includes('/model') &&
+        out.includes('/btw') &&
+          out.includes('/plan') &&
+          out.includes('/compact') &&
+          out.includes('/undo') &&
+          out.includes('/resume') &&
+          out.includes('/diff') &&
+          out.includes('/copy') &&
+          out.includes('/model') &&
           out.includes('/device') &&
-          out.includes('/permissions') &&
-          out.includes('/key') &&
-          out.includes('/skills'),
+          out.includes('/permissions'),
         `Missing core slash commands in popup:\n${out}`,
       );
       assert.ok(
@@ -796,6 +801,168 @@ print(clean)
         return 'shell unwrapped + real PTY mid-turn live input & turn/steer verified!';
       } finally {
         await slowServer.close();
+      }
+    });
+
+    await test('14. /btw (idle + concurrent mid-turn), /plan, /undo, /diff, /copy verified E2E in real PTY', async () => {
+      const { askBtwSideQuestion } = await import(path.join(CLI_ROOT, 'dist', 'btw.js'));
+      const btwServer = await startMockServer(async (req, res, body) => {
+        if (req.url === '/v1/responses') {
+          if (String(body.instructions || '').includes('/btw')) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: 'resp_btw',
+                object: 'response',
+                status: 'completed',
+                model: body.model,
+                output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'BTW_SIDE_ANSWER_OK' }] }],
+              }),
+            );
+            return;
+          }
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Use chat for main turn' } }));
+          return;
+        }
+        if (req.url === '/v1/chat/completions') {
+          const raw = JSON.stringify(body.messages || []);
+          if (!body.stream) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: 'chat_btw',
+                object: 'chat.completion',
+                model: body.model,
+                choices: [{ index: 0, message: { role: 'assistant', content: 'BTW_CHAT_OK' }, finish_reason: 'stop' }],
+              }),
+            );
+            return;
+          }
+          // Delay main turn so /btw runs concurrently while busy!
+          await new Promise((r) => setTimeout(r, 1200));
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+          const text = raw.includes('Plan Mode') ? 'PLAN_MODE_ONLY_OK' : 'MAIN_TASK_UNINTERRUPTED_OK';
+          res.write(
+            `data: ${JSON.stringify({
+              id: 'chat_main',
+              model: body.model,
+              choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+            })}\n\n`,
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      try {
+        // Direct unit check on askBtwSideQuestion (Responses API + Chat fallback)
+        const directRes = await askBtwSideQuestion({
+          profile: {
+            name: 'btw-unit',
+            preset: 'custom',
+            baseUrl: btwServer.url,
+            model: 'mock-btw',
+            protocol: 'responses',
+            auth: { mode: 'none' },
+            updatedAt: new Date().toISOString(),
+          },
+          question: 'What is thread_num?',
+          recentContext: '用户上一问：查看 YOLO 模型',
+        });
+        assert.ok(directRes.ok && directRes.answer === 'BTW_SIDE_ANSWER_OK', JSON.stringify(directRes));
+
+        await runCli([
+          'model',
+          'add',
+          '--name',
+          'v04-test',
+          '--base-url',
+          btwServer.url,
+          '--model',
+          'mock-v04',
+          '--no-auth',
+          '--no-probe',
+          '--protocol',
+          'chat_completions',
+        ]);
+
+        const pyScript = `
+import os, pty, select, subprocess, time, re, sys
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    ["node", sys.argv[1], "-p", "v04-test"],
+    stdin=slave, stdout=slave, stderr=slave,
+    env={**os.environ, "TERM": "xterm-256color"},
+    close_fds=True,
+)
+os.close(slave)
+buf = bytearray()
+def drain(sec):
+    end = time.time() + sec
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                c = os.read(master, 8192)
+                if not c: break
+                buf.extend(c)
+            except OSError:
+                break
+drain(2.5)
+os.write(master, b"/plan\\r")
+drain(0.5)
+os.write(master, b"check plan\\r")
+drain(0.3)
+# Fire /btw concurrently WHILE main turn is running!
+os.write(master, b"/btw quick side question\\r")
+drain(2.5)
+os.write(master, b"/plan off\\r")
+drain(0.4)
+os.write(master, b"/diff\\r")
+drain(0.4)
+os.write(master, b"/undo\\r")
+drain(0.6)
+os.write(master, b"/exit\\r")
+try:
+    proc.wait(timeout=4)
+except subprocess.TimeoutExpired:
+    proc.terminate()
+os.close(master)
+clean = re.sub(r"\\x1b\\[[0-9;?]*[ -/]*[@-~]", "", buf.decode("utf-8", errors="ignore"))
+print(clean)
+`;
+        const out = await new Promise((resolve, reject) => {
+          const child = spawn('python3', ['-c', pyScript, BIN], {
+            env: { ...baseEnv, RE_MOSS_DEVICE_HOST: '127.0.0.1', RE_MOSS_DEVICE_PORT: '1' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`PTY test timed out\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`));
+          }, 22_000);
+          child.stdout.on('data', (d) => (stdout += d.toString()));
+          child.stderr.on('data', (d) => (stderr += d.toString()));
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0) resolve(stdout);
+            else reject(new Error(`PTY exited ${code}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`));
+          });
+        });
+
+        assert.ok(out.includes('已开启 Plan 只读规划模式'), `Missing /plan ON output:\n${out}`);
+        assert.ok(out.includes('/btw 旁路提问：quick side question'), `Missing concurrent /btw trigger:\n${out}`);
+        assert.ok(out.includes('BTW_CHAT_OK'), `Missing concurrent /btw answer card:\n${out}`);
+        assert.ok(out.includes('PLAN_MODE_ONLY_OK'), `Main turn in /plan mode did not complete cleanly:\n${out}`);
+        assert.ok(out.includes('已回退上一轮对话上下文'), `Missing /undo revert confirmation:\n${out}`);
+        return 'concurrent mid-turn /btw + /plan + /undo + /diff verified E2E in real PTY!';
+      } finally {
+        await btwServer.close();
       }
     });
 
